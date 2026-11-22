@@ -8,6 +8,7 @@
 //   NAP_CDN_DATA            mirror を置くフォルダ。既定は ./data
 //   NAP_CDN_UPSTREAM        取り寄せ元の基底。既定は https://github.com
 //   NAP_CDN_FETCH_INTERVAL_MS  ブランチ再検証の最小間隔。既定は 30000
+//   NAP_PAGES               ページのホスト名とリポジトリの対応。JSON 形式で {"ホスト名": "組織/リポジトリ"}
 
 const http = require('http');
 const fs = require('fs');
@@ -28,6 +29,23 @@ fs.mkdirSync(ARCHIVES_DIR, { recursive: true });
 const ID_PATTERN = /^[0-9a-f]{64}(-[A-Za-z0-9][A-Za-z0-9._-]*)?$/;
 const CODE_PATTERN = /^[0-9a-z]{3,}$/;
 const SEGMENT_PATTERN = /^[A-Za-z0-9][A-Za-z0-9._-]*$/;
+
+// ページ: ホスト名にリポジトリを割り当て、その最新の正式版をサイトとして配信する。
+function parsePages(text) {
+    const pages = new Map();
+    if (!text) return pages;
+    try {
+        for (const [host, repo] of Object.entries(JSON.parse(text))) {
+            const parts = String(repo).split('/');
+            if (parts.length !== 2 || !SEGMENT_PATTERN.test(parts[0]) || !SEGMENT_PATTERN.test(parts[1])) continue;
+            pages.set(host.toLowerCase(), { owner: parts[0], repo: parts[1] });
+        }
+    } catch {
+        console.error('NAP_PAGES の形式が不正です');
+    }
+    return pages;
+}
+const PAGES = parsePages(process.env.NAP_PAGES);
 
 const MIME_TYPES = {
     '.html': 'text/html; charset=utf-8',
@@ -239,7 +257,7 @@ const OPENAPI = {
                         in: 'path',
                         required: true,
                         schema: { type: 'string' },
-                        description: '「<参照>/<ファイルのパス>」。参照は版ID、「版ID-ラベル」、版コード、タグやブランチの完全な名前、コミットのいずれか。完全な名前はたとえば nap-index',
+                        description: '「<参照>/<ファイルのパス>」。参照は版ID、「版ID-ラベル」、版コード、タグやブランチの完全な名前、コミット、latest のいずれか。完全な名前はたとえば nap-index',
                     },
                 ],
                 responses: {
@@ -552,7 +570,15 @@ async function resolveRef(dir, refText) {
     // 版ID または ID-ラベル
     if (ID_PATTERN.test(refText)) {
         const commit = await revParseCommit(dir, `refs/tags/nap/${refText}`);
-        if (commit) return { commit, immutable: true };
+        if (commit) {
+            const { entries } = await readIndex(dir);
+            const idPart = refText.slice(0, 64);
+            const label = refText.length > 65 ? refText.slice(65) : null;
+            const entry = entries.find(
+                (e) => e.id === idPart && (label ? e.tag === label : !e.tag),
+            );
+            return { commit, immutable: true, sourceCommit: entry?.source || null };
+        }
     }
     // 版コード
     if (CODE_PATTERN.test(refText) && !ID_PATTERN.test(refText)) {
@@ -561,7 +587,7 @@ async function resolveRef(dir, refText) {
         if (hit) {
             const tag = `nap/${hit.id}${hit.tag ? `-${hit.tag}` : ''}`;
             const commit = await revParseCommit(dir, `refs/tags/${tag}`);
-            if (commit) return { commit, immutable: true };
+            if (commit) return { commit, immutable: true, sourceCommit: hit.source || null };
         }
     }
     // コミット SHA そのもの
@@ -574,6 +600,22 @@ async function resolveRef(dir, refText) {
 
 async function isBranchRef(dir, refText) {
     return Boolean(await revParseCommit(dir, `refs/heads/${refText}`));
+}
+
+// latest の解決。最新の正式版を指す。
+async function resolveLatestSite(dir) {
+    const { entries } = await readIndex(dir);
+    const latest = latestOf(entries);
+    if (!latest) return null;
+    return { commit: latest.commit, immutable: false, sourceCommit: latest.source || null };
+}
+
+async function gitObjectType(dir, target) {
+    try {
+        return (await gitText(['cat-file', '-t', target], dir)).trim();
+    } catch {
+        return null;
+    }
 }
 
 function validFilePath(filePath) {
@@ -624,9 +666,70 @@ async function serveFile(req, res, dir, resolved, filePath) {
     child.on('error', () => res.destroy());
 }
 
+// サイトとしての配信。フォルダには index.html を返し、末尾に / が無ければ付け直す。
+// 版の参照では、版に無いファイルを版の出典から返す。
+async function serveSiteFile(req, res, dir, resolved, filePath, pathname) {
+    let commit = resolved.commit;
+    let target = filePath;
+    let type = target === '' ? 'tree' : await gitObjectType(dir, `${commit}:${target}`);
+    if (type === null && resolved.sourceCommit) {
+        const sourceType = await gitObjectType(dir, `${resolved.sourceCommit}:${target}`);
+        if (sourceType !== null) {
+            commit = resolved.sourceCommit;
+            type = sourceType;
+        }
+    }
+    if (type === 'tree') {
+        if (pathname && !pathname.endsWith('/')) {
+            res.writeHead(301, {
+                Location: `${pathname}/`,
+                'Access-Control-Allow-Origin': '*',
+            });
+            res.end();
+            return;
+        }
+        target = target === '' ? 'index.html' : `${target}/index.html`;
+        if (
+            commit === resolved.commit &&
+            resolved.sourceCommit &&
+            (await gitObjectType(dir, `${commit}:${target}`)) === null &&
+            (await gitObjectType(dir, `${resolved.sourceCommit}:${target}`)) !== null
+        ) {
+            commit = resolved.sourceCommit;
+        }
+    }
+    await serveFile(req, res, dir, { commit, immutable: resolved.immutable }, target);
+}
+
 // ---- ルーティング ----
 
-async function handleRaw(req, res, owner, repo, rest) {
+// ページ: 割り当てられたリポジトリの最新の正式版を、そのままサイトとして配信する。
+async function handlePage(req, res, page, segments, pathname) {
+    const dir = await ensureRepo(page.owner, page.repo);
+    await fetchRepo(page.owner, page.repo);
+    if (!(await isNapRepo(dir))) {
+        sendError(res, 404, 'NAP のリポジトリではありません');
+        return;
+    }
+    const resolved = await resolveLatestSite(dir);
+    if (!resolved) {
+        sendError(res, 404, '見つかりません');
+        return;
+    }
+    const filePath = segments.join('/');
+    if (filePath !== '' && !validFilePath(filePath)) {
+        sendError(res, 404, '見つかりません');
+        return;
+    }
+    await serveSiteFile(req, res, dir, resolved, filePath, pathname);
+}
+
+function pageForHost(req) {
+    const host = String(req.headers.host || '').split(':')[0].toLowerCase();
+    return PAGES.get(host) || null;
+}
+
+async function handleRaw(req, res, owner, repo, rest, pathname) {
     const dir = await ensureRepo(owner, repo);
     if (!(await isNapRepo(dir))) {
         await fetchRepo(owner, repo, { miss: true });
@@ -635,29 +738,31 @@ async function handleRaw(req, res, owner, repo, rest) {
             return;
         }
     }
+    const resolveAny = async (refText) =>
+        refText === 'latest' ? resolveLatestSite(dir) : resolveRef(dir, refText);
     // 参照は最大で残りの全て、最小で1要素。長い参照から順に試す。
-    for (let k = rest.length - 1; k >= 1; k--) {
+    for (let k = rest.length; k >= 1; k--) {
         const refText = rest.slice(0, k).join('/');
         const filePath = rest.slice(k).join('/');
-        if (!validFilePath(filePath)) continue;
-        let resolved = await resolveRef(dir, refText);
+        if (filePath !== '' && !validFilePath(filePath)) continue;
+        let resolved = await resolveAny(refText);
         if (resolved && !resolved.immutable) {
             await fetchRepo(owner, repo);
-            resolved = (await resolveRef(dir, refText)) || resolved;
+            resolved = (await resolveAny(refText)) || resolved;
         }
         if (!resolved) continue;
-        await serveFile(req, res, dir, resolved, filePath);
+        await serveSiteFile(req, res, dir, resolved, filePath, pathname);
         return;
     }
     // どの参照でも解決できなければ、未取り寄せの可能性があるので1回だけ取り寄せて再試行。
     await fetchRepo(owner, repo, { miss: true });
-    for (let k = rest.length - 1; k >= 1; k--) {
+    for (let k = rest.length; k >= 1; k--) {
         const refText = rest.slice(0, k).join('/');
         const filePath = rest.slice(k).join('/');
-        if (!validFilePath(filePath)) continue;
-        const resolved = await resolveRef(dir, refText);
+        if (filePath !== '' && !validFilePath(filePath)) continue;
+        const resolved = await resolveAny(refText);
         if (!resolved) continue;
-        await serveFile(req, res, dir, resolved, filePath);
+        await serveSiteFile(req, res, dir, resolved, filePath, pathname);
         return;
     }
     sendError(res, 404, '見つかりません');
@@ -997,16 +1102,21 @@ async function handle(req, res) {
         sendError(res, 405, 'GET だけに対応しています');
         return;
     }
-    if (segments.length === 0) {
-        sendJson(res, 200, OPENAPI, 'public, max-age=300');
-        return;
-    }
     if (segments.length === 1 && segments[0] === 'healthz') {
         res.writeHead(200, { 'Content-Type': 'text/plain; charset=utf-8' });
         res.end('ok\n');
         return;
     }
     try {
+        const page = pageForHost(req);
+        if (page) {
+            await handlePage(req, res, page, segments, url.pathname);
+            return;
+        }
+        if (segments.length === 0) {
+            sendJson(res, 200, OPENAPI, 'public, max-age=300');
+            return;
+        }
         if (segments[0] === 'api') {
             let style = 'api';
             let rest = segments.slice(1);
@@ -1049,13 +1159,13 @@ async function handle(req, res) {
             sendError(res, 404, 'API が見つかりません');
             return;
         }
-        if (segments.length >= 4) {
+        if (segments.length >= 3) {
             const [owner, repo, ...rest] = segments;
             if (!SEGMENT_PATTERN.test(owner) || !SEGMENT_PATTERN.test(repo)) {
                 sendError(res, 400, 'リポジトリの指定が不正です');
                 return;
             }
-            await handleRaw(req, res, owner, repo, rest);
+            await handleRaw(req, res, owner, repo, rest, url.pathname);
             return;
         }
         sendError(res, 404, '見つかりません');
