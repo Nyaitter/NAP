@@ -285,12 +285,13 @@ const OPENAPI = {
             },
             VersionEntry: {
                 type: 'object',
-                required: ['id', 'code', 'tag', 'test', 'commit', 'source', 'created_at'],
+                required: ['id', 'code', 'tag', 'test', 'deprecated', 'commit', 'source', 'created_at'],
                 properties: {
                     id: { type: 'string', description: '版ID' },
                     code: { type: 'string', nullable: true, description: '版コード' },
                     tag: { type: 'string', nullable: true, description: '開発中の版のラベル。正式版は null' },
                     test: { type: 'boolean', description: '開発中の版かどうか' },
+                    deprecated: { type: 'boolean', description: '非推奨かどうか' },
                     commit: { type: 'string', description: '版の専用コミット' },
                     source: { type: 'string', nullable: true, description: '出典コミット' },
                     created_at: { type: 'string', format: 'date-time', description: '発行日時' },
@@ -531,6 +532,7 @@ function presentEntry(entry, style) {
         code: entry.code || null,
         tag: entry.tag || null,
         test: Boolean(entry.tag),
+        deprecated: Boolean(entry.deprecated),
         commit: entry.commit,
         source: entry.source || null,
     };

@@ -16,6 +16,7 @@ function usage(stream = console.error) {
     stream('  remove   導入したパッケージを取り除く');
     stream('  list     版の一覧を出す');
     stream('  show     版の内容を見る');
+    stream('  deprecate 版を非推奨にする');
     stream('  search   パッケージを探す');
     stream('');
     stream('ヘルプ: nap <コマンド> --help');
@@ -73,6 +74,16 @@ function commandHelp(command) {
             '',
             'オプション:',
             '  --repo <所有者>/<リポジトリ>   対象を指定する',
+        ],
+        deprecate: [
+            '使い方: nap deprecate <版> [オプション]',
+            'リポジトリの中で実行すると、指定した版を非推奨にします。',
+            '版は版コードか版IDで指定します。',
+            '',
+            'オプション:',
+            '  --clear              非推奨を取り消す',
+            '  --remote <リモート>  公開先を変える。既定は origin',
+            '  --no-push            変更を作るだけで、公開しない',
         ],
         search: [
             '使い方: nap search [キーワード...] [--limit <件数>]',
@@ -268,6 +279,24 @@ async function main(argv) {
             return 2;
         }
         await remove(positional[0], { yes: Boolean(options.yes) });
+        return 0;
+    }
+    if (command === 'deprecate') {
+        const { deprecate } = require('./lib/deprecate');
+        const { positional, options, error } = parseOptions(rest, ['remote', 'clear', 'no-push'], ['clear', 'no-push']);
+        if (error || positional.length !== 1) {
+            if (error) fail(error);
+            else fail('版を1つ指定してください。');
+            commandHelp('deprecate');
+            return 2;
+        }
+        const { ensureGit } = require('./lib/git');
+        ensureGit();
+        await deprecate(positional[0], {
+            remote: options.remote,
+            clear: Boolean(options.clear),
+            noPush: Boolean(options['no-push']),
+        });
         return 0;
     }
     if (command === 'search') {
