@@ -476,6 +476,7 @@ export function createClient({ cache, fetch: fetchImpl, rawBase: rawBaseOption, 
                             tag: entry.tag || null,
                             code: entry.code || null,
                             source: entry.source || null,
+                            deprecated: Boolean(entry.deprecated),
                             description: entry.description || '',
                         });
                     }
@@ -502,6 +503,7 @@ export function createClient({ cache, fetch: fetchImpl, rawBase: rawBaseOption, 
                     tag: entry.tag || null,
                     code: entry.code || null,
                     source: entry.source || null,
+                    deprecated: Boolean(entry.deprecated),
                 });
             }
         }

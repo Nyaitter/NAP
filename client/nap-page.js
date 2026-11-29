@@ -87,7 +87,7 @@ export function createNapPage(options = {}) {
     const client = givenClient || createClient({ rawBase, fetch: fetchImpl, cache: cache || createCacheStorageCache() });
     let currentVersionId = options.currentVersionId || null;
 
-    // 版の一覧。索引の順。各要素は { id, code, tag, commit, source, at, description }。
+    // 版の一覧。索引の順。各要素は { id, code, tag, commit, source, at, deprecated, description }。
     async function versions({ fresh = false } = {}) {
         const { entries } = await client.listVersions(source, { fresh });
         return entries;
