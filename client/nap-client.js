@@ -453,6 +453,30 @@ export function createClient({ cache, fetch: fetchImpl, rawBase: rawBaseOption, 
         }
     }
 
+    // 配信サーバーの版一覧を1ページ分返す。API は新しい順に返す。
+    async function fetchVersionsPage(repo, cursor, fresh) {
+        const suffix = cursor
+            ? `/versions?limit=100&cursor=${encodeURIComponent(cursor)}`
+            : '/versions?limit=100';
+        const res = await requestWithRetry(apiUrlFor(repo, suffix), fresh ? { cache: 'no-store' } : undefined);
+        if (!res || !res.ok) throw new Error(`HTTP ${res ? res.status : '?'}`);
+        const data = await res.json();
+        const list = Array.isArray(data) ? data : data.versions || [];
+        return {
+            entries: list.map((entry) => ({
+                id: entry.id,
+                commit: entry.commit,
+                at: entry.created_at || entry.at,
+                tag: entry.tag || null,
+                code: entry.code || null,
+                source: entry.source || null,
+                deprecated: Boolean(entry.deprecated),
+                description: entry.description || '',
+            })),
+            nextCursor: data && data.has_next && data.next_cursor ? data.next_cursor : null,
+        };
+    }
+
     // 索引から版の一覧を返す。latestOnly では先頭ファイルと最後のチャンクだけを読む。
     // 各項目の tag は、正式版では null、TestVersion ではそのラベル。
     async function listVersions(repo, { latestOnly = false, fresh = false } = {}) {
@@ -461,27 +485,10 @@ export function createClient({ cache, fetch: fetchImpl, rawBase: rawBaseOption, 
                 const entries = [];
                 let cursor = null;
                 for (;;) {
-                    const suffix = cursor
-                        ? `/versions?limit=100&cursor=${encodeURIComponent(cursor)}`
-                        : '/versions?limit=100';
-                    const res = await requestWithRetry(apiUrlFor(repo, suffix), fresh ? { cache: 'no-store' } : undefined);
-                    if (!res || !res.ok) throw new Error(`HTTP ${res ? res.status : '?'}`);
-                    const data = await res.json();
-                    const list = Array.isArray(data) ? data : data.versions || [];
-                    for (const entry of list) {
-                        entries.push({
-                            id: entry.id,
-                            commit: entry.commit,
-                            at: entry.created_at || entry.at,
-                            tag: entry.tag || null,
-                            code: entry.code || null,
-                            source: entry.source || null,
-                            deprecated: Boolean(entry.deprecated),
-                            description: entry.description || '',
-                        });
-                    }
-                    if (latestOnly || !data || !data.has_next || !data.next_cursor) break;
-                    cursor = data.next_cursor;
+                    const page = await fetchVersionsPage(repo, cursor, fresh);
+                    entries.push(...page.entries);
+                    if (latestOnly || !page.nextCursor) break;
+                    cursor = page.nextCursor;
                 }
                 // API は新しい順に返す。内部では索引と同じ古い順にそろえる。
                 entries.reverse();
@@ -514,13 +521,20 @@ export function createClient({ cache, fetch: fetchImpl, rawBase: rawBaseOption, 
     // 後ろのチャンクから順に読み、正式版が見つかった時点で止める。
     async function latestVersion(repo) {
         if (viaApi) {
-            const { entries } = await listVersions(repo);
-            for (let i = entries.length - 1; i >= 0; i--) {
-                if (!entries[i].tag) {
-                    return { id: entries[i].id, commit: entries[i].commit, at: entries[i].at, tag: null };
+            try {
+                // 新しい順にページをたどり、最初に見つかった正式版が最新。
+                let cursor = null;
+                for (;;) {
+                    const page = await fetchVersionsPage(repo, cursor, false);
+                    for (const entry of page.entries) {
+                        if (!entry.tag) {
+                            return { id: entry.id, commit: entry.commit, at: entry.at, tag: null };
+                        }
+                    }
+                    if (!page.nextCursor) return null;
+                    cursor = page.nextCursor;
                 }
-            }
-            return null;
+            } catch (_) {}
         }
         const { ref: indexRef, head } = await readIndexHead(repo);
         for (let i = head.chunks.length - 1; i >= 0; i--) {
