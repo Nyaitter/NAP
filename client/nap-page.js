@@ -139,6 +139,10 @@ export function createNapPage(options = {}) {
         return `nap-page:${String(source).toLowerCase()}:${versionId}`;
     }
 
+    // 格納が最後まで終わった版にだけ付ける目印。途中で終わった版は
+    // 格納済みとして扱わないために使う。
+    const COMPLETE_MARKER = '__nap_meta__';
+
     // 取得結果を Cache Storage へ格納する。キーは版の中のパスそのまま
     // 構成員は nap_modules/<参照>/ の下。Service Worker からはこの
     // キャッシュを版のファイルとして参照できる。
@@ -163,19 +167,28 @@ export function createNapPage(options = {}) {
                 } catch (_) {}
             }
         }
+        await storage.put(
+            COMPLETE_MARKER,
+            new Response('1', { headers: { 'Content-Type': 'text/plain; charset=utf-8' } }),
+        );
         return cacheName(result.versionId);
     }
 
-    // 格納済みの版IDの一覧。
+    // 格納済みの版IDの一覧。格納が最後まで終わった版だけを返す。
     async function storedVersions() {
         if (typeof caches === 'undefined') {
             throw new Error('Cache Storage が使えない環境です。');
         }
         const prefix = `nap-page:${String(source).toLowerCase()}:`;
-        const keys = await caches.keys();
-        return keys
-            .filter((key) => key.startsWith(prefix))
-            .map((key) => key.slice(prefix.length));
+        const versions = [];
+        for (const key of await caches.keys()) {
+            if (!key.startsWith(prefix)) continue;
+            const storage = await caches.open(key);
+            if (await storage.match(COMPLETE_MARKER)) {
+                versions.push(key.slice(prefix.length));
+            }
+        }
+        return versions;
     }
 
     // 指定した版を現在にして、他の版のキャッシュを消す。
