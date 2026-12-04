@@ -527,7 +527,7 @@ export function createClient({ cache, fetch: fetchImpl, rawBase: rawBaseOption, 
                 for (;;) {
                     const page = await fetchVersionsPage(repo, cursor, false);
                     for (const entry of page.entries) {
-                        if (!entry.tag) {
+                        if (!entry.tag && !entry.deprecated) {
                             return { id: entry.id, commit: entry.commit, at: entry.at, tag: null };
                         }
                     }
@@ -540,7 +540,7 @@ export function createClient({ cache, fetch: fetchImpl, rawBase: rawBaseOption, 
         for (let i = head.chunks.length - 1; i >= 0; i--) {
             const list = JSON.parse(await fetchText(repo, indexRef, head.chunks[i].file));
             for (let j = list.length - 1; j >= 0; j--) {
-                if (!list[j].tag) {
+                if (!list[j].tag && !list[j].deprecated) {
                     return { id: list[j].id, commit: list[j].commit, at: list[j].at, tag: null };
                 }
             }
