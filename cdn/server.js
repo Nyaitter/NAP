@@ -544,7 +544,7 @@ function presentEntry(entry, style) {
 function latestOf(entries) {
     let latest = null;
     for (const entry of entries) {
-        if (!entry.tag) latest = entry;
+        if (!entry.tag && !entry.deprecated) latest = entry;
     }
     return latest;
 }
