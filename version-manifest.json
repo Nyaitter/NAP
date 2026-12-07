@@ -1,7 +1,7 @@
 {
   "files": {
     "client/README.md": "0111efb3e46cb161f70bc21b533d2b3b8f42c5a7fc1ac4e6d4fb742bb64b9132",
-    "client/nap-client.js": "c35e7556fcec896f36e6651cdc55fb28c7d826b8e0df915246e92a5346b896ee",
+    "client/nap-client.js": "e62a28b744ed7f8382b313fa89a99f63346e474a41f62dfe438c09099f7e875a",
     "client/nap-page.js": "1fdef1ffa244fadf769f84f98672a013693d046159e8219de6782702c35f1786",
     "client/package.json": "2398a67264beba1673913490ad4015161337352eb7dd4534157762ff7d9448da"
   },
