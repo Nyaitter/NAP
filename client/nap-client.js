@@ -302,6 +302,9 @@ export function createClient({ cache, fetch: fetchImpl, rawBase: rawBaseOption, 
     }
 
     const RETRY_DELAYS_MS = [1000, 2000, 4000];
+    const MISMATCH_RETRY_DELAYS_MS = [1000, 3000];
+    const ZIP_RETRY_DELAYS_MS = [1000, 3000];
+    const VERSION_RETRY_DELAYS_MS = [2000, 5000];
     const STALL_MS = 30000;
 
     function sleep(ms) {
@@ -628,7 +631,7 @@ export function createClient({ cache, fetch: fetchImpl, rawBase: rawBaseOption, 
     // 版のファイルを ZIP で一括取得する。配信サーバー経由ではそのアーカイブを、
     // GitHub から直接取るときは版のタグの ZIP を使う。
     // 進捗は download が受信バイト数、unpack が展開したファイル数で進む。
-    async function fetchPackageFilesViaZip(repo, versionId, tag, manifest, stats) {
+    async function fetchPackageFilesViaZipOnce(repo, versionId, tag, manifest, stats) {
         let url;
         if (viaApi) {
             const ref = pathRefFor(versionId, tag, true);
@@ -690,6 +693,28 @@ export function createClient({ cache, fetch: fetchImpl, rawBase: rawBaseOption, 
         return files;
     }
 
+    // ZIP の取得は、読み取りの中断や照合の失敗を間隔を空けて再試行する。
+    async function fetchPackageFilesViaZip(repo, versionId, tag, manifest, stats) {
+        const byteFetchedBefore = stats ? stats.byteFetched || 0 : 0;
+        const byteTotalBefore = stats ? stats.byteTotal || 0 : 0;
+        let lastError = null;
+        for (let attempt = 0; attempt <= ZIP_RETRY_DELAYS_MS.length; attempt++) {
+            if (attempt > 0) {
+                await sleep(ZIP_RETRY_DELAYS_MS[attempt - 1]);
+                if (stats) {
+                    stats.byteFetched = byteFetchedBefore;
+                    stats.byteTotal = byteTotalBefore;
+                }
+            }
+            try {
+                return await fetchPackageFilesViaZipOnce(repo, versionId, tag, manifest, stats);
+            } catch (error) {
+                lastError = error;
+            }
+        }
+        throw lastError;
+    }
+
     // 版のファイルを1点ずつ取得する。キャッシュにあるファイルは取得しない。
     async function fetchPackageFiles(repo, versionId, tag, manifest, stats) {
         if (stats) {
@@ -721,7 +746,13 @@ export function createClient({ cache, fetch: fetchImpl, rawBase: rawBaseOption, 
             }
             let bytes = await fetchBytes(repo, refText, rel);
             let actual = await sha256Hex(bytes);
-            if (actual !== expected) {
+            // 照合が合わない応答は、間隔を空けて取り直す。
+            for (
+                let retry = 0;
+                actual !== expected && retry < MISMATCH_RETRY_DELAYS_MS.length;
+                retry++
+            ) {
+                await sleep(MISMATCH_RETRY_DELAYS_MS[retry]);
                 bytes = await fetchBytes(repo, refText, rel);
                 actual = await sha256Hex(bytes);
             }
@@ -844,11 +875,27 @@ export function createClient({ cache, fetch: fetchImpl, rawBase: rawBaseOption, 
     }
 
     // ref は「<版ID>」または「<版ID>-<ラベル>」。TestVersion を使うときは明示指定する。
+    // 取得全体が失敗したら、間隔を空けて最初からやり直す。やり直しでは
+    // 照合済みのファイルがキャッシュから再利用される。
     async function fetchVersion(repo, ref, options) {
         const { id, tag } = await resolveRef(repo, ref);
-        const stats = { fetched: 0, cached: 0, total: 0, onProgress: options && options.onProgress };
-        const result = await fetchPackage(repo, id, tag, stats, false);
-        return { ...result, stats };
+        let lastError = null;
+        for (let attempt = 0; attempt <= VERSION_RETRY_DELAYS_MS.length; attempt++) {
+            if (attempt > 0) await sleep(VERSION_RETRY_DELAYS_MS[attempt - 1]);
+            const stats = {
+                fetched: 0,
+                cached: 0,
+                total: 0,
+                onProgress: options && options.onProgress,
+            };
+            try {
+                const result = await fetchPackage(repo, id, tag, stats, false);
+                return { ...result, stats };
+            } catch (error) {
+                lastError = error;
+            }
+        }
+        throw lastError;
     }
 
     // 指定をソースと版の参照に分ける。版の参照は版IDでも版コードでもよい。
