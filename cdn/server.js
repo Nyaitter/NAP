@@ -14,12 +14,30 @@ const http = require('http');
 const fs = require('fs');
 const path = require('path');
 const { execFile, spawn } = require('child_process');
+const { createSnapshotBuilder } = require('./git-snapshot');
 
 const PORT = Number(process.env.PORT || 8780);
 const DATA_DIR = process.env.NAP_CDN_DATA || path.join(__dirname, 'data');
 const UPSTREAM = (process.env.NAP_CDN_UPSTREAM || 'https://github.com').replace(/\/+$/, '');
 const FETCH_INTERVAL_MS = Number(process.env.NAP_CDN_FETCH_INTERVAL_MS || 30000);
 const MISS_FETCH_INTERVAL_MS = 5000;
+// 配信を許可する所有者。既定は Nyaitter と nyantorusabu (Client のフォーク)。
+const ALLOWED_OWNERS = new Set(
+    String(process.env.CDN_ALLOWED_OWNERS || 'Nyaitter,nyantorusabu')
+        .split(',')
+        .map((s) => s.trim().toLowerCase())
+        .filter(Boolean),
+);
+// 追加で許可するリポジトリ。「所有者/リポジトリ」をカンマ区切りで指定する。
+const ALLOWED_REPOS = new Set(
+    String(process.env.CDN_ALLOWED_REPOS || '')
+        .split(',')
+        .map((s) => s.trim().toLowerCase())
+        .filter(Boolean),
+);
+function isAllowedRepo(owner, repo) {
+    return ALLOWED_OWNERS.has(owner.toLowerCase()) || ALLOWED_REPOS.has(`${owner}/${repo}`.toLowerCase());
+}
 
 const REPOS_DIR = path.join(DATA_DIR, 'repos');
 fs.mkdirSync(REPOS_DIR, { recursive: true });
@@ -415,6 +433,11 @@ function repoDir(owner, repo) {
 }
 
 async function ensureRepo(owner, repo) {
+    if (!isAllowedRepo(owner, repo)) {
+        const error = new Error('repository not allowed');
+        error.code = 'ENOENT';
+        throw error;
+    }
     const key = repoKey(owner, repo);
     const dir = repoDir(owner, repo);
     if (fs.existsSync(path.join(dir, 'HEAD'))) return dir;
@@ -444,6 +467,7 @@ async function fetchRepo(owner, repo, { miss = false, wait = true } = {}) {
             await git(['fetch', '--prune', '--quiet', 'origin'], dir);
             lastFetchAt.set(key, Date.now());
             declarationCache.delete(dir);
+            snapshotCache.delete(key);
         } catch {
             // 取り寄せに失敗しても、手元の内容で配信を続ける。
         }
@@ -498,11 +522,9 @@ async function readDeclaration(dir) {
     return doc;
 }
 
-// NAP のリポジトリかどうか。宣言か版があればよい。
-async function isNapRepo(dir) {
-    if (await readDeclaration(dir)) return true;
-    const { entries } = await readIndex(dir);
-    return entries.length > 0;
+// 手元に取り寄せたリポジトリとして読めるかどうか。
+async function repoExists(dir) {
+    return fs.existsSync(path.join(dir, 'HEAD'));
 }
 
 const descriptionCache = new Map();
@@ -541,6 +563,48 @@ function presentEntry(entry, style) {
     return presented;
 }
 
+// API が返す最新。既定ブランチから組み立てたスナップショットの版IDが索引にあればその項目、
+// 無ければ組み立てた内容を表す項目を返す。
+async function latestEntryFor(owner, repo, dir, entries) {
+    let snap = null;
+    try {
+        snap = await buildLatestSnapshot(owner, repo, dir);
+    } catch (error) {
+        console.error('snapshot:', error && error.message);
+    }
+    if (!snap) return latestOf(entries);
+    const hit = entries.find((e) => e.id === snap.id && !e.tag);
+    if (hit) return hit;
+    let at = null;
+    try {
+        at = new Date((await gitText(['log', '-1', '--format=%cI', snap.head], dir))).toISOString();
+    } catch {
+        at = new Date().toISOString();
+    }
+    return {
+        id: snap.id,
+        code: null,
+        tag: null,
+        deprecated: false,
+        commit: snap.commit,
+        source: snap.head,
+        at,
+    };
+}
+
+// 組み立てた最新スナップショットが索引に無ければ、一覧の末尾 (新しい側) に加える。
+async function withSnapshotLatest(owner, repo, dir, entries) {
+    let snap = null;
+    try {
+        snap = await buildLatestSnapshot(owner, repo, dir);
+    } catch {
+        return entries;
+    }
+    if (!snap || entries.some((e) => e.id === snap.id)) return entries;
+    const entry = await latestEntryFor(owner, repo, dir, entries);
+    return entry && entry.id === snap.id ? [...entries, entry] : entries;
+}
+
 function latestOf(entries) {
     let latest = null;
     for (const entry of entries) {
@@ -560,7 +624,7 @@ async function revParseCommit(dir, ref) {
 }
 
 // refText をコミットへ解決する。immutable はタグ・コミット・版ID・版コード由来。
-async function resolveRef(dir, refText) {
+async function resolveRef(dir, refText, owner, repo) {
     if (!refText || refText.includes('..')) return null;
     // タグ・ブランチの完全な名前
     for (const candidate of [`refs/tags/${refText}`, `refs/heads/${refText}`]) {
@@ -592,6 +656,17 @@ async function resolveRef(dir, refText) {
             if (commit) return { commit, immutable: true, sourceCommit: hit.source || null };
         }
     }
+    // 既定ブランチから組み立てた最新スナップショットの版ID
+    if (owner && repo && /^[0-9a-f]{64}$/.test(refText)) {
+        try {
+            const snap = await buildLatestSnapshot(owner, repo, dir);
+            if (snap && snap.id === refText) {
+                return { commit: snap.commit, immutable: true, sourceCommit: snap.sourceCommit };
+            }
+        } catch {
+            // 組み立てられないときは他の解決に任せる。
+        }
+    }
     // コミット SHA そのもの
     if (/^[0-9a-f]{7,64}$/.test(refText)) {
         const commit = await revParseCommit(dir, refText);
@@ -604,12 +679,45 @@ async function isBranchRef(dir, refText) {
     return Boolean(await revParseCommit(dir, `refs/heads/${refText}`));
 }
 
-// latest の解決。最新の正式版を指す。
-async function resolveLatestSite(dir) {
-    const { entries } = await readIndex(dir);
-    const latest = latestOf(entries);
-    if (!latest) return null;
-    return { commit: latest.commit, immutable: false, sourceCommit: latest.source || null };
+const snapshots = createSnapshotBuilder({ git, gitText, ensureRepo, fetchRepo });
+const snapshotCache = new Map();
+
+// 既定ブランチの先頭から組み立てたスナップショット。
+// 同じ内容の版が refs/tags/nap/<版ID> にあれば、その版コミットをそのまま使う。
+async function buildLatestSnapshot(owner, repo, dir) {
+    const head = await snapshots.defaultBranchHead(dir);
+    if (!head) return null;
+    const key = repoKey(owner, repo);
+    const cached = snapshotCache.get(key);
+    if (cached && cached.head === head) return cached;
+    const built = await snapshots.build(dir, head);
+    let commit = null;
+    let sourceCommit = null;
+    const tagged = await revParseCommit(dir, `refs/tags/nap/${built.id}`);
+    if (tagged) {
+        const tree = await gitText(['rev-parse', `${tagged}^{tree}`], dir);
+        const synthTree = await snapshots.writeTree(dir, built.files);
+        if (tree === synthTree) {
+            commit = tagged;
+            const { entries } = await readIndex(dir);
+            const entry = entries.find((e) => e.id === built.id && !e.tag);
+            sourceCommit = entry?.source || null;
+        } else {
+            commit = synthTree;
+        }
+    } else {
+        commit = await snapshots.writeTree(dir, built.files);
+    }
+    const result = { head, id: built.id, commit, sourceCommit, manifest: built.manifest };
+    snapshotCache.set(key, result);
+    return result;
+}
+
+// latest の解決。既定ブランチの先頭から組み立てたスナップショットを指す。
+async function resolveLatestSite(dir, owner, repo) {
+    const snap = await buildLatestSnapshot(owner, repo, dir);
+    if (!snap) return null;
+    return { commit: snap.commit, immutable: false, sourceCommit: snap.sourceCommit, snapshotId: snap.id };
 }
 
 async function gitObjectType(dir, target) {
@@ -709,11 +817,11 @@ async function serveSiteFile(req, res, dir, resolved, filePath, pathname) {
 async function handlePage(req, res, page, segments, pathname) {
     const dir = await ensureRepo(page.owner, page.repo);
     await fetchRepo(page.owner, page.repo);
-    if (!(await isNapRepo(dir))) {
+    if (!(await repoExists(dir))) {
         sendError(res, 404, 'NAP のリポジトリではありません');
         return;
     }
-    const resolved = await resolveLatestSite(dir);
+    const resolved = await resolveLatestSite(dir, page.owner, page.repo);
     if (!resolved) {
         sendError(res, 404, '見つかりません');
         return;
@@ -733,15 +841,15 @@ function pageForHost(req) {
 
 async function handleRaw(req, res, owner, repo, rest, pathname) {
     const dir = await ensureRepo(owner, repo);
-    if (!(await isNapRepo(dir))) {
+    if (!(await repoExists(dir))) {
         await fetchRepo(owner, repo, { miss: true });
-        if (!(await isNapRepo(dir))) {
+        if (!(await repoExists(dir))) {
             sendError(res, 404, 'NAP のリポジトリではありません');
             return;
         }
     }
     const resolveAny = async (refText) =>
-        refText === 'latest' ? resolveLatestSite(dir) : resolveRef(dir, refText);
+        refText === 'latest' ? resolveLatestSite(dir, owner, repo) : resolveRef(dir, refText, owner, repo);
     // 参照は最大で残りの全て、最小で1要素。長い参照から順に試す。
     for (let k = rest.length; k >= 1; k--) {
         const refText = rest.slice(0, k).join('/');
@@ -773,13 +881,13 @@ async function handleRaw(req, res, owner, repo, rest, pathname) {
 async function handleRepoInfo(req, res, owner, repo, style) {
     const dir = await ensureRepo(owner, repo);
     await fetchRepo(owner, repo, { wait: false });
-    if (!(await isNapRepo(dir))) {
+    if (!(await repoExists(dir))) {
         sendError(res, 404, 'NAP のリポジトリではありません');
         return;
     }
     const declaration = await readDeclaration(dir);
     const { entries } = await readIndex(dir);
-    const latest = latestOf(entries);
+    const latest = await latestEntryFor(owner, repo, dir, entries);
     sendJson(
         res,
         200,
@@ -803,13 +911,14 @@ async function handleRepoInfo(req, res, owner, repo, style) {
 async function handleVersions(req, res, owner, repo, style, url) {
     const dir = await ensureRepo(owner, repo);
     await fetchRepo(owner, repo, { wait: false });
-    if (!(await isNapRepo(dir))) {
+    if (!(await repoExists(dir))) {
         sendError(res, 404, 'NAP のリポジトリではありません');
         return;
     }
-    const { entries } = await readIndex(dir);
+    const { entries: indexed } = await readIndex(dir);
+    const entries = await withSnapshotLatest(owner, repo, dir, indexed);
     if (style !== 'api') {
-        const latest = latestOf(entries);
+        const latest = await latestEntryFor(owner, repo, dir, entries);
         sendJson(
             res,
             200,
@@ -851,17 +960,20 @@ async function handleVersions(req, res, owner, repo, style, url) {
 async function handleVersionDetail(req, res, owner, repo, refText, style) {
     const dir = await ensureRepo(owner, repo);
     await fetchRepo(owner, repo, { wait: false });
-    if (!(await isNapRepo(dir))) {
+    if (!(await repoExists(dir))) {
         sendError(res, 404, 'NAP のリポジトリではありません');
         return;
     }
     const { entries } = await readIndex(dir);
-    const entry = resolveEntry(entries, refText);
+    let entry = resolveEntry(entries, refText);
+    if (!entry) entry = await snapshotEntryFor(owner, repo, dir, refText);
     if (!entry) {
         sendError(res, 404, '版が見つかりません');
         return;
     }
-    const manifest = await versionManifest(dir, entry);
+    const manifest = entry.snapshotManifest
+        ? await manifestWithSizes(dir, entry.commit, JSON.parse(entry.snapshotManifest.toString('utf8')))
+        : await versionManifest(dir, entry);
     const description = await versionDescription(dir, entry);
     sendJson(
         res,
@@ -874,6 +986,44 @@ async function handleVersionDetail(req, res, owner, repo, refText, style) {
         },
         'public, max-age=31536000, immutable',
     );
+}
+
+async function snapshotEntryFor(owner, repo, dir, refText) {
+    if (!/^[0-9a-f]{64}$/.test(refText)) return null;
+    let snap = null;
+    try {
+        snap = await buildLatestSnapshot(owner, repo, dir);
+    } catch {
+        return null;
+    }
+    if (!snap || snap.id !== refText) return null;
+    return {
+        id: snap.id,
+        code: null,
+        tag: null,
+        deprecated: false,
+        commit: snap.commit,
+        source: snap.head,
+        at: null,
+        snapshotManifest: snap.manifest,
+    };
+}
+
+async function manifestWithSizes(dir, commit, manifest) {
+    if (manifest && manifest.files) {
+        try {
+            const tree = await gitText(['ls-tree', '-r', '-l', '-z', commit], dir);
+            const sizes = {};
+            for (const record of tree.split('\0')) {
+                const match = /^\d+ blob [0-9a-f]+\s+(\d+)	(.+)$/.exec(record);
+                if (match && Object.prototype.hasOwnProperty.call(manifest.files, match[2])) {
+                    sizes[match[2]] = Number(match[1]);
+                }
+            }
+            manifest.sizes = sizes;
+        } catch {}
+    }
+    return manifest;
 }
 
 const manifestCache = new Map();
@@ -958,12 +1108,13 @@ async function ensureArchiveFile(dir, entry) {
 async function handleVersionArchive(req, res, owner, repo, refText) {
     const dir = await ensureRepo(owner, repo);
     await fetchRepo(owner, repo);
-    if (!(await isNapRepo(dir))) {
+    if (!(await repoExists(dir))) {
         sendError(res, 404, 'NAP のリポジトリではありません');
         return;
     }
     const { entries } = await readIndex(dir);
-    const entry = resolveEntry(entries, refText);
+    let entry = resolveEntry(entries, refText);
+    if (!entry) entry = await snapshotEntryFor(owner, repo, dir, refText);
     if (!entry) {
         sendError(res, 404, '版が見つかりません');
         return;
