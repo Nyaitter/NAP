@@ -25,14 +25,14 @@ const MISS_FETCH_INTERVAL_MS = 5000;
 const ALLOWED_OWNERS = new Set(
     String(process.env.CDN_ALLOWED_OWNERS || 'Nyaitter,nyantorusabu')
         .split(',')
-        .map((s) => s.trim().toLowerCase())
+        .map((v) => v.trim().toLowerCase())
         .filter(Boolean),
 );
 // 追加で許可するリポジトリ。「所有者/リポジトリ」をカンマ区切りで指定する。
 const ALLOWED_REPOS = new Set(
     String(process.env.CDN_ALLOWED_REPOS || '')
         .split(',')
-        .map((s) => s.trim().toLowerCase())
+        .map((v) => v.trim().toLowerCase())
         .filter(Boolean),
 );
 function isAllowedRepo(owner, repo) {
@@ -43,6 +43,8 @@ const REPOS_DIR = path.join(DATA_DIR, 'repos');
 fs.mkdirSync(REPOS_DIR, { recursive: true });
 const ARCHIVES_DIR = path.join(DATA_DIR, 'archives');
 fs.mkdirSync(ARCHIVES_DIR, { recursive: true });
+const SNAPSHOTS_DIR = path.join(DATA_DIR, 'snapshots');
+fs.mkdirSync(SNAPSHOTS_DIR, { recursive: true });
 
 const ID_PATTERN = /^[0-9a-f]{64}(-[A-Za-z0-9][A-Za-z0-9._-]*)?$/;
 const CODE_PATTERN = /^[0-9a-z]{3,}$/;
@@ -432,6 +434,60 @@ function repoDir(owner, repo) {
     return path.join(REPOS_DIR, owner.toLowerCase(), `${repo.toLowerCase()}.git`);
 }
 
+const existingRepos = new Set();
+
+async function repoExists(dir) {
+    if (existingRepos.has(dir)) return true;
+    try {
+        await fs.promises.access(path.join(dir, 'HEAD'));
+        existingRepos.add(dir);
+        return true;
+    } catch {
+        return false;
+    }
+}
+
+// リポジトリの参照一覧を保持し、要求ごとの git rev-parse 乱発を防ぐ。
+const refsCache = new Map();
+const refsInFlight = new Map();
+
+async function loadRefs(dir, { force = false } = {}) {
+    if (!force && refsCache.has(dir)) return refsCache.get(dir);
+    if (!force && refsInFlight.has(dir)) return refsInFlight.get(dir);
+    const job = (async () => {
+        const refs = new Map();
+        let headRef = null;
+        try {
+            headRef = await gitText(['symbolic-ref', '--quiet', 'HEAD'], dir);
+        } catch {
+            headRef = null;
+        }
+        try {
+            const out = (
+                await git(['for-each-ref', '--format=%(refname) %(objectname) %(*objectname)'], dir)
+            ).toString('utf8');
+            for (const line of out.split('\n')) {
+                if (!line) continue;
+                const parts = line.split(' ');
+                const refname = parts[0];
+                const oid = parts[1];
+                const peeled = parts[2] || '';
+                if (refname && oid) refs.set(refname, peeled || oid);
+            }
+        } catch {}
+        const headCommit = headRef ? refs.get(headRef) || null : null;
+        const result = { refs, headRef, headCommit };
+        refsCache.set(dir, result);
+        return result;
+    })();
+    refsInFlight.set(dir, job);
+    try {
+        return await job;
+    } finally {
+        refsInFlight.delete(dir);
+    }
+}
+
 async function ensureRepo(owner, repo) {
     if (!isAllowedRepo(owner, repo)) {
         const error = new Error('repository not allowed');
@@ -440,16 +496,18 @@ async function ensureRepo(owner, repo) {
     }
     const key = repoKey(owner, repo);
     const dir = repoDir(owner, repo);
-    if (fs.existsSync(path.join(dir, 'HEAD'))) return dir;
+    if (await repoExists(dir)) return dir;
     return withRepoLock(key, async () => {
-        if (fs.existsSync(path.join(dir, 'HEAD'))) return dir;
-        const tmp = `${dir}.tmp-${process.pid}`;
-        fs.rmSync(tmp, { recursive: true, force: true });
-        fs.mkdirSync(path.dirname(dir), { recursive: true });
+        if (await repoExists(dir)) return dir;
+        const tmp = `${dir}.tmp-${process.pid}-${Date.now()}`;
+        await fs.promises.rm(tmp, { recursive: true, force: true });
+        await fs.promises.mkdir(path.dirname(dir), { recursive: true });
         await git(['clone', '--mirror', '--quiet', `${UPSTREAM}/${owner}/${repo}.git`, tmp]);
-        fs.renameSync(tmp, dir);
+        await fs.promises.rename(tmp, dir);
+        existingRepos.add(dir);
         lastFetchAt.set(key, Date.now());
         declarationCache.delete(dir);
+        refsCache.delete(dir);
         return dir;
     });
 }
@@ -467,7 +525,14 @@ async function fetchRepo(owner, repo, { miss = false, wait = true } = {}) {
             await git(['fetch', '--prune', '--quiet', 'origin'], dir);
             lastFetchAt.set(key, Date.now());
             declarationCache.delete(dir);
-            snapshotCache.delete(key);
+            const info = await loadRefs(dir, { force: true });
+            const prev = snapshotCache.get(key);
+            if (info.headCommit && (!prev || prev.head !== info.headCommit)) {
+                // 新しい先頭コミットが来ていれば裏で組み立て、完了までは前の版を配信し続ける。
+                ensureSnapshotBuild(owner, repo, dir, info.headCommit).catch((err) => {
+                    console.error('background snapshot:', err && err.message);
+                });
+            }
         } catch {
             // 取り寄せに失敗しても、手元の内容で配信を続ける。
         }
@@ -479,29 +544,39 @@ async function fetchRepo(owner, repo, { miss = false, wait = true } = {}) {
 // ---- 索引と宣言 ----
 
 const indexCache = new Map();
+const indexInFlight = new Map();
 
 async function readIndex(dir) {
-    let headSha = null;
-    try {
-        headSha = await gitText(['rev-parse', '--verify', '--quiet', 'refs/tags/nap-index'], dir);
-    } catch {
-        try {
-            headSha = await gitText(['rev-parse', '--verify', '--quiet', 'refs/heads/nap/index'], dir);
-        } catch {
-            return { entries: [], headSha: null };
-        }
-    }
+    const { refs } = await loadRefs(dir);
+    const headSha = refs.get('refs/tags/nap-index') || refs.get('refs/heads/nap/index') || null;
+    if (!headSha) return { entries: [], headSha: null };
     const cached = indexCache.get(dir);
     if (cached && cached.headSha === headSha) return cached;
-    const head = JSON.parse(await gitText(['show', `${headSha}:index.json`], dir));
-    const entries = [];
-    for (const chunk of head.chunks || []) {
-        const part = JSON.parse(await gitText(['show', `${headSha}:${chunk.file}`], dir));
-        if (Array.isArray(part)) entries.push(...part);
+    const flightKey = `${dir}\n${headSha}`;
+    if (indexInFlight.has(flightKey)) return indexInFlight.get(flightKey);
+    const job = (async () => {
+        const head = JSON.parse(await gitText(['show', `${headSha}:index.json`], dir));
+        const chunkFiles = (head.chunks || []).map((c) => `${headSha}:${c.file}`);
+        const entries = [];
+        if (chunkFiles.length > 0) {
+            const blobs = await snapshots.batchReadObjects(dir, chunkFiles);
+            for (const spec of chunkFiles) {
+                const buf = blobs.get(spec);
+                if (!buf) continue;
+                const part = JSON.parse(buf.toString('utf8'));
+                if (Array.isArray(part)) entries.push(...part);
+            }
+        }
+        const result = { entries, headSha };
+        indexCache.set(dir, result);
+        return result;
+    })();
+    indexInFlight.set(flightKey, job);
+    try {
+        return await job;
+    } finally {
+        indexInFlight.delete(flightKey);
     }
-    const result = { entries, headSha };
-    indexCache.set(dir, result);
-    return result;
 }
 
 const declarationCache = new Map();
@@ -522,15 +597,51 @@ async function readDeclaration(dir) {
     return doc;
 }
 
-// 手元に取り寄せたリポジトリとして読めるかどうか。
-async function repoExists(dir) {
-    return fs.existsSync(path.join(dir, 'HEAD'));
-}
+// 互換のため残す (allowlist 済みリポジトリが存在するかどうか)。
 
 const descriptionCache = new Map();
 
+// 複数版の説明を1回の git log --no-walk --stdin でまとめて読む。
+async function preloadDescriptions(dir, entries) {
+    const missing = [];
+    const seen = new Set();
+    for (const entry of entries) {
+        if (!entry || !entry.commit || entry.snapshotManifest) continue;
+        if (descriptionCache.has(entry.commit) || seen.has(entry.commit)) continue;
+        seen.add(entry.commit);
+        missing.push(entry.commit);
+    }
+    if (missing.length === 0) return;
+    try {
+        const out = await new Promise((resolve, reject) => {
+            const child = execFile(
+                'git',
+                ['-C', dir, 'log', '--no-walk=unsorted', '--stdin', '--format=%H%x1f%b%x1e'],
+                { maxBuffer: 64 * 1024 * 1024 },
+                (error, stdout) => {
+                    if (error) reject(error);
+                    else resolve(stdout.toString('utf8'));
+                },
+            );
+            child.stdin.end(`${missing.join('\n')}\n`);
+        });
+        for (const rec of out.split('\x1e')) {
+            const trimmed = rec.replace(/^\n+/, '');
+            if (!trimmed) continue;
+            const sep = trimmed.indexOf('\x1f');
+            if (sep < 0) continue;
+            const sha = trimmed.slice(0, sep).trim();
+            const body = trimmed.slice(sep + 1).trim();
+            if (sha) descriptionCache.set(sha, body);
+        }
+    } catch {
+        // 個別取得へフォールバックする。
+    }
+}
+
 // 版の説明。専用コミットの本文がそのまま説明になる。コミットは変わらないため保持する。
 async function versionDescription(dir, entry) {
+    if (!entry || !entry.commit || entry.snapshotManifest) return '';
     if (descriptionCache.has(entry.commit)) {
         return descriptionCache.get(entry.commit);
     }
@@ -575,12 +686,6 @@ async function latestEntryFor(owner, repo, dir, entries) {
     if (!snap) return latestOf(entries);
     const hit = entries.find((e) => e.id === snap.id && !e.tag);
     if (hit) return hit;
-    let at = null;
-    try {
-        at = new Date((await gitText(['log', '-1', '--format=%cI', snap.head], dir))).toISOString();
-    } catch {
-        at = new Date().toISOString();
-    }
     return {
         id: snap.id,
         code: null,
@@ -588,7 +693,7 @@ async function latestEntryFor(owner, repo, dir, entries) {
         deprecated: false,
         commit: snap.commit,
         source: snap.head,
-        at,
+        at: snap.at || new Date().toISOString(),
     };
 }
 
@@ -623,19 +728,30 @@ async function revParseCommit(dir, ref) {
     }
 }
 
+const refCache = new Map();
+
 // refText をコミットへ解決する。immutable はタグ・コミット・版ID・版コード由来。
+// immutable な解決結果は変わらないため保持する。
 async function resolveRef(dir, refText, owner, repo) {
     if (!refText || refText.includes('..')) return null;
-    // タグ・ブランチの完全な名前
-    for (const candidate of [`refs/tags/${refText}`, `refs/heads/${refText}`]) {
-        const commit = await revParseCommit(dir, candidate);
-        if (commit) {
-            return { commit, immutable: candidate.startsWith('refs/tags/') };
-        }
-    }
+    const key = `${dir}\n${refText}`;
+    if (refCache.has(key)) return refCache.get(key);
+    const resolved = await resolveRefFresh(dir, refText, owner, repo);
+    if (resolved && resolved.immutable) refCache.set(key, resolved);
+    return resolved;
+}
+
+async function resolveRefFresh(dir, refText, owner, repo) {
+    const { refs } = await loadRefs(dir);
+    // タグ・ブランチの完全な名前 (メモリ上の refsCache で即座に判定)
+    const tagCommit = refs.get(`refs/tags/${refText}`);
+    if (tagCommit) return { commit: tagCommit, immutable: true };
+    const headCommit = refs.get(`refs/heads/${refText}`);
+    if (headCommit) return { commit: headCommit, immutable: false };
+
     // 版ID または ID-ラベル
     if (ID_PATTERN.test(refText)) {
-        const commit = await revParseCommit(dir, `refs/tags/nap/${refText}`);
+        const commit = refs.get(`refs/tags/nap/${refText}`);
         if (commit) {
             const { entries } = await readIndex(dir);
             const idPart = refText.slice(0, 64);
@@ -651,8 +767,8 @@ async function resolveRef(dir, refText, owner, repo) {
         const { entries } = await readIndex(dir);
         const hit = entries.find((entry) => entry.code === refText);
         if (hit) {
-            const tag = `nap/${hit.id}${hit.tag ? `-${hit.tag}` : ''}`;
-            const commit = await revParseCommit(dir, `refs/tags/${tag}`);
+            const tag = `refs/tags/nap/${hit.id}${hit.tag ? `-${hit.tag}` : ''}`;
+            const commit = refs.get(tag) || (await revParseCommit(dir, tag));
             if (commit) return { commit, immutable: true, sourceCommit: hit.source || null };
         }
     }
@@ -675,42 +791,127 @@ async function resolveRef(dir, refText, owner, repo) {
     return null;
 }
 
-async function isBranchRef(dir, refText) {
-    return Boolean(await revParseCommit(dir, `refs/heads/${refText}`));
-}
-
 const snapshots = createSnapshotBuilder({ git, gitText, ensureRepo, fetchRepo });
 const snapshotCache = new Map();
+const snapshotInFlight = new Map();
 
-// 既定ブランチの先頭から組み立てたスナップショット。
-// 同じ内容の版が refs/tags/nap/<版ID> にあれば、その版コミットをそのまま使う。
-async function buildLatestSnapshot(owner, repo, dir) {
-    const head = await snapshots.defaultBranchHead(dir);
-    if (!head) return null;
+function snapshotDiskPath(owner, repo, suffix) {
+    return path.join(SNAPSHOTS_DIR, `${owner.toLowerCase()}__${repo.toLowerCase()}__${suffix}.json`);
+}
+
+async function readSnapshotFromDisk(dir, filePath) {
+    try {
+        const raw = await fs.promises.readFile(filePath, 'utf8');
+        const doc = JSON.parse(raw);
+        if (!doc || !doc.head || !doc.id || !doc.commit || typeof doc.manifest !== 'string') return null;
+        const type = await gitObjectType(dir, doc.commit);
+        if (type !== 'commit' && type !== 'tree') return null;
+        return {
+            head: doc.head,
+            id: doc.id,
+            commit: doc.commit,
+            sourceCommit: doc.sourceCommit || null,
+            manifest: Buffer.from(doc.manifest, 'utf8'),
+            at: doc.at || null,
+        };
+    } catch {
+        return null;
+    }
+}
+
+async function writeSnapshotToDisk(owner, repo, result) {
+    const payload = JSON.stringify({
+        head: result.head,
+        id: result.id,
+        commit: result.commit,
+        sourceCommit: result.sourceCommit || null,
+        manifest: result.manifest.toString('utf8'),
+        at: result.at || null,
+    });
+    for (const suffix of [result.head, 'last']) {
+        const target = snapshotDiskPath(owner, repo, suffix);
+        const tmp = `${target}.tmp-${process.pid}-${Date.now()}-${Math.random().toString(16).slice(2)}`;
+        try {
+            await fs.promises.writeFile(tmp, payload, 'utf8');
+            await fs.promises.rename(tmp, target);
+        } catch {
+            await fs.promises.rm(tmp, { force: true }).catch(() => {});
+        }
+    }
+}
+
+// 同一リポジトリ・同一コミットの組み立ては1回だけに集約する。
+function ensureSnapshotBuild(owner, repo, dir, head) {
     const key = repoKey(owner, repo);
-    const cached = snapshotCache.get(key);
-    if (cached && cached.head === head) return cached;
-    const built = await snapshots.build(dir, head);
-    let commit = null;
-    let sourceCommit = null;
-    const tagged = await revParseCommit(dir, `refs/tags/nap/${built.id}`);
-    if (tagged) {
-        const tree = await gitText(['rev-parse', `${tagged}^{tree}`], dir);
-        const synthTree = await snapshots.writeTree(dir, built.files);
-        if (tree === synthTree) {
+    const flightKey = `${key}@${head}`;
+    if (snapshotInFlight.has(flightKey)) return snapshotInFlight.get(flightKey);
+    const job = (async () => {
+        const fromDisk = await readSnapshotFromDisk(dir, snapshotDiskPath(owner, repo, head));
+        if (fromDisk && fromDisk.head === head) {
+            snapshotCache.set(key, fromDisk);
+            return fromDisk;
+        }
+        const built = await snapshots.build(dir, head);
+        let commit = null;
+        let sourceCommit = null;
+        const { refs } = await loadRefs(dir);
+        const tagged = refs.get(`refs/tags/nap/${built.id}`) || null;
+        if (tagged && (await snapshots.treeMatches(dir, tagged, built.files))) {
             commit = tagged;
             const { entries } = await readIndex(dir);
             const entry = entries.find((e) => e.id === built.id && !e.tag);
             sourceCommit = entry?.source || null;
         } else {
-            commit = synthTree;
+            commit = await snapshots.writeTree(dir, built.files);
         }
-    } else {
-        commit = await snapshots.writeTree(dir, built.files);
+        let at = null;
+        try {
+            at = new Date(await gitText(['log', '-1', '--format=%cI', head], dir)).toISOString();
+        } catch {
+            at = new Date().toISOString();
+        }
+        const result = { head, id: built.id, commit, sourceCommit, manifest: built.manifest, at };
+        snapshotCache.set(key, result);
+        await writeSnapshotToDisk(owner, repo, result);
+        return result;
+    })();
+    snapshotInFlight.set(flightKey, job);
+    job.catch(() => {}).finally(() => {
+        if (snapshotInFlight.get(flightKey) === job) snapshotInFlight.delete(flightKey);
+    });
+    return job;
+}
+
+// 既定ブランチの先頭から組み立てたスナップショット。
+// 既に前の版があれば即座に返し、新しい版は裏で組み立てる (stale-while-revalidate)。
+async function buildLatestSnapshot(owner, repo, dir, { allowStale = true } = {}) {
+    const { headCommit: head } = await loadRefs(dir);
+    if (!head) return null;
+    const key = repoKey(owner, repo);
+    const cached = snapshotCache.get(key);
+    if (cached && cached.head === head) return cached;
+    if (cached && allowStale) {
+        ensureSnapshotBuild(owner, repo, dir, head).catch((err) => {
+            console.error('snapshot refresh:', err && err.message);
+        });
+        return cached;
     }
-    const result = { head, id: built.id, commit, sourceCommit, manifest: built.manifest };
-    snapshotCache.set(key, result);
-    return result;
+    const exactDisk = await readSnapshotFromDisk(dir, snapshotDiskPath(owner, repo, head));
+    if (exactDisk && exactDisk.head === head) {
+        snapshotCache.set(key, exactDisk);
+        return exactDisk;
+    }
+    if (allowStale) {
+        const lastDisk = await readSnapshotFromDisk(dir, snapshotDiskPath(owner, repo, 'last'));
+        if (lastDisk) {
+            snapshotCache.set(key, lastDisk);
+            ensureSnapshotBuild(owner, repo, dir, head).catch((err) => {
+                console.error('snapshot refresh:', err && err.message);
+            });
+            return lastDisk;
+        }
+    }
+    return ensureSnapshotBuild(owner, repo, dir, head);
 }
 
 // latest の解決。既定ブランチの先頭から組み立てたスナップショットを指す。
@@ -720,12 +921,88 @@ async function resolveLatestSite(dir, owner, repo) {
     return { commit: snap.commit, immutable: false, sourceCommit: snap.sourceCommit, snapshotId: snap.id };
 }
 
-async function gitObjectType(dir, target) {
-    try {
-        return (await gitText(['cat-file', '-t', target], dir)).trim();
-    } catch {
-        return null;
+// コミット/ツリー内の全ファイルとフォルダを1回の ls-tree で取得して保持する。
+const TREE_CACHE_LIMIT = 64;
+const treeEntriesCache = new Map();
+const treeEntriesInFlight = new Map();
+
+async function loadTreeEntries(dir, treeish) {
+    const key = `${dir}\n${treeish}`;
+    if (treeEntriesCache.has(key)) {
+        const val = treeEntriesCache.get(key);
+        treeEntriesCache.delete(key);
+        treeEntriesCache.set(key, val);
+        return val;
     }
+    if (treeEntriesInFlight.has(key)) return treeEntriesInFlight.get(key);
+    const job = (async () => {
+        const out = (await git(['ls-tree', '-r', '-l', '-z', treeish], dir)).toString('utf8');
+        const files = new Map();
+        const dirs = new Set();
+        for (const record of out.split('\0')) {
+            if (!record) continue;
+            const tab = record.indexOf('\t');
+            if (tab < 0) continue;
+            const rel = record.slice(tab + 1);
+            const meta = record.slice(0, tab).trim().split(/\s+/);
+            // mode type oid size
+            if (meta.length >= 4 && meta[1] === 'blob') {
+                const oid = meta[2];
+                const size = Number(meta[3]);
+                files.set(rel, { oid, size: Number.isFinite(size) ? size : -1 });
+                let slash = rel.lastIndexOf('/');
+                while (slash > 0) {
+                    const parent = rel.slice(0, slash);
+                    if (dirs.has(parent)) break;
+                    dirs.add(parent);
+                    slash = parent.lastIndexOf('/');
+                }
+            }
+        }
+        const result = { files, dirs };
+        treeEntriesCache.set(key, result);
+        while (treeEntriesCache.size > TREE_CACHE_LIMIT) {
+            const oldest = treeEntriesCache.keys().next().value;
+            treeEntriesCache.delete(oldest);
+        }
+        return result;
+    })();
+    treeEntriesInFlight.set(key, job);
+    try {
+        return await job;
+    } finally {
+        treeEntriesInFlight.delete(key);
+    }
+}
+
+// 対象はコミット起点のパスで変わらないため、種類は保持する。
+const objectTypeCache = new Map();
+
+async function gitObjectType(dir, target) {
+    const colon = target.indexOf(':');
+    if (colon === 40 && /^[0-9a-f]{40}$/.test(target.slice(0, 40))) {
+        const treeish = target.slice(0, 40);
+        const rel = target.slice(41);
+        if (rel === '') return 'tree';
+        try {
+            const { files, dirs } = await loadTreeEntries(dir, treeish);
+            if (files.has(rel)) return 'blob';
+            if (dirs.has(rel)) return 'tree';
+            return null;
+        } catch {
+            // fallback to cat-file -t
+        }
+    }
+    const key = `${dir}\n${target}`;
+    if (objectTypeCache.has(key)) return objectTypeCache.get(key);
+    let type = null;
+    try {
+        type = (await gitText(['cat-file', '-t', target], dir)).trim();
+    } catch {
+        type = null;
+    }
+    objectTypeCache.set(key, type);
+    return type;
 }
 
 function validFilePath(filePath) {
@@ -749,21 +1026,246 @@ function sendError(res, status, message) {
     sendJson(res, status, { error: message });
 }
 
+// 版のファイル内容。コミットは変わらないため、一度読んだ内容は保持する。
+// 保持量には上限を設け、超えた分は古いものから捨てる。
+const BLOB_CACHE_LIMIT_BYTES = 128 * 1024 * 1024;
+const BLOB_CACHE_FILE_LIMIT_BYTES = 16 * 1024 * 1024;
+const blobCache = new Map();
+let blobCacheBytes = 0;
+
+function storeBlob(key, buf) {
+    const old = blobCache.get(key);
+    if (old) blobCacheBytes -= old.length;
+    blobCache.delete(key);
+    blobCache.set(key, buf);
+    if (buf) blobCacheBytes += buf.length;
+    while (blobCacheBytes > BLOB_CACHE_LIMIT_BYTES && blobCache.size > 1) {
+        const oldest = blobCache.keys().next().value;
+        const value = blobCache.get(oldest);
+        blobCache.delete(oldest);
+        if (value) blobCacheBytes -= value.length;
+    }
+}
+
+function gitBuffer(args, cwd) {
+    return new Promise((resolve, reject) => {
+        execFile(
+            'git',
+            args,
+            { cwd, maxBuffer: 64 * 1024 * 1024, encoding: 'buffer' },
+            (error, stdout) => {
+                if (error) reject(error);
+                else resolve(stdout);
+            },
+        );
+    });
+}
+
+// リポジトリごとに常駐する git cat-file --batch ワーカー (無通信 30 秒で自動終了)。
+// 1ファイルごとにプロセスを起動せず、並列要求を1本のパイプでさばく。
+const BATCH_IDLE_MS = 30000;
+const batchReaders = new Map();
+
+function getBatchReader(dir) {
+    let reader = batchReaders.get(dir);
+    if (reader && !reader.closed) return reader;
+    const child = spawn('git', ['-C', dir, 'cat-file', '--batch'], {
+        stdio: ['pipe', 'pipe', 'ignore'],
+    });
+    reader = {
+        child,
+        closed: false,
+        queue: [],
+        state: 'header',
+        expectedSize: 0,
+        buf: Buffer.alloc(0),
+        timer: null,
+        resetIdle() {
+            if (this.timer) clearTimeout(this.timer);
+            this.timer = setTimeout(() => {
+                if (this.queue.length === 0 && !this.closed) {
+                    this.close();
+                }
+            }, BATCH_IDLE_MS);
+            if (this.timer.unref) this.timer.unref();
+        },
+        close(err) {
+            if (this.closed) return;
+            this.closed = true;
+            if (this.timer) clearTimeout(this.timer);
+            if (batchReaders.get(dir) === this) batchReaders.delete(dir);
+            try {
+                this.child.stdin.end();
+            } catch {}
+            if (err) {
+                try {
+                    this.child.kill();
+                } catch {}
+            }
+            while (this.queue.length > 0) {
+                const item = this.queue.shift();
+                item.reject(err || new Error('git cat-file --batch closed'));
+            }
+        },
+        read(spec) {
+            return new Promise((resolve, reject) => {
+                if (this.closed) {
+                    reject(new Error('reader closed'));
+                    return;
+                }
+                this.queue.push({ resolve, reject });
+                this.resetIdle();
+                this.child.stdin.write(`${spec}\n`);
+            });
+        },
+    };
+    child.on('error', (err) => reader.close(err));
+    child.stdin.on('error', (err) => reader.close(err));
+    child.on('close', () => reader.close(new Error('git cat-file --batch exited')));
+    child.stdout.on('data', (chunk) => {
+        if (reader.closed) return;
+        reader.buf = reader.buf.length === 0 ? chunk : Buffer.concat([reader.buf, chunk]);
+        while (!reader.closed && reader.queue.length > 0) {
+            if (reader.state === 'header') {
+                const nl = reader.buf.indexOf(0x0a);
+                if (nl < 0) break;
+                const line = reader.buf.subarray(0, nl).toString('utf8');
+                reader.buf = reader.buf.subarray(nl + 1);
+                if (line.endsWith(' missing')) {
+                    const item = reader.queue.shift();
+                    item.resolve(null);
+                    reader.resetIdle();
+                    continue;
+                }
+                const parts = line.split(' ');
+                const size = Number(parts[2]);
+                if (parts.length < 3 || !Number.isFinite(size) || size < 0) {
+                    reader.close(new Error(`invalid cat-file --batch header: ${line}`));
+                    return;
+                }
+                reader.expectedSize = size;
+                reader.state = 'body';
+            } else {
+                if (reader.buf.length < reader.expectedSize + 1) break;
+                const content = Buffer.from(reader.buf.subarray(0, reader.expectedSize));
+                reader.buf = reader.buf.subarray(reader.expectedSize + 1);
+                reader.state = 'header';
+                const item = reader.queue.shift();
+                item.resolve(content);
+                reader.resetIdle();
+            }
+        }
+    });
+    batchReaders.set(dir, reader);
+    reader.resetIdle();
+    return reader;
+}
+
+async function readBlobViaBatch(dir, spec) {
+    try {
+        return await getBatchReader(dir).read(spec);
+    } catch {
+        return gitBuffer(['cat-file', 'blob', spec], dir);
+    }
+}
+
+const blobInFlight = new Map();
+
+// 戻り値: Buffer は内容、null は存在しない、undefined は保持対象外の大きなファイル。
+async function loadBlob(dir, target) {
+    const key = `${dir}\n${target}`;
+    if (blobCache.has(key)) {
+        const buf = blobCache.get(key);
+        blobCache.delete(key);
+        blobCache.set(key, buf);
+        return buf;
+    }
+    if (blobInFlight.has(key)) return blobInFlight.get(key);
+    const job = (async () => {
+        let size;
+        let readSpec = target;
+        const colon = target.indexOf(':');
+        if (colon === 40 && /^[0-9a-f]{40}$/.test(target.slice(0, 40))) {
+            try {
+                const { files } = await loadTreeEntries(dir, target.slice(0, 40));
+                const entry = files.get(target.slice(41));
+                if (!entry) {
+                    storeBlob(key, null);
+                    return null;
+                }
+                size = entry.size;
+                readSpec = entry.oid;
+            } catch {
+                // fallback
+            }
+        }
+        if (size === undefined || size < 0) {
+            try {
+                size = Number(await gitText(['cat-file', '-s', target], dir));
+            } catch {
+                storeBlob(key, null);
+                return null;
+            }
+        }
+        if (!Number.isFinite(size) || size > BLOB_CACHE_FILE_LIMIT_BYTES) return undefined;
+        let buf;
+        try {
+            buf = await readBlobViaBatch(dir, readSpec);
+        } catch {
+            storeBlob(key, null);
+            return null;
+        }
+        if (!buf || buf.length !== size) {
+            storeBlob(key, null);
+            return null;
+        }
+        storeBlob(key, buf);
+        return buf;
+    })();
+    blobInFlight.set(key, job);
+    try {
+        return await job;
+    } finally {
+        blobInFlight.delete(key);
+    }
+}
+
 async function serveFile(req, res, dir, resolved, filePath) {
     const target = `${resolved.commit}:${filePath}`;
+    const type = MIME_TYPES[path.extname(filePath).toLowerCase()] || 'application/octet-stream';
+    const cacheControl = resolved.immutable
+        ? 'public, max-age=31536000, immutable'
+        : 'public, max-age=60';
+    const buf = await loadBlob(dir, target);
+    if (buf === null) {
+        sendError(res, 404, 'ファイルが見つかりません');
+        return;
+    }
+    if (buf !== undefined) {
+        res.writeHead(200, {
+            'Content-Type': type,
+            'Content-Length': buf.length,
+            'Access-Control-Allow-Origin': '*',
+            'Cache-Control': cacheControl,
+        });
+        if (req.method === 'HEAD') {
+            res.end();
+            return;
+        }
+        res.end(buf);
+        return;
+    }
+    // 大きなファイルは保持せず、従来どおり流す。
     if (!(await gitOk(['cat-file', '-e', target], dir))) {
         sendError(res, 404, 'ファイルが見つかりません');
         return;
     }
     const size = Number(await gitText(['cat-file', '-s', target], dir));
-    const type = MIME_TYPES[path.extname(filePath).toLowerCase()] || 'application/octet-stream';
     res.writeHead(200, {
         'Content-Type': type,
         'Content-Length': size,
         'Access-Control-Allow-Origin': '*',
-        'Cache-Control': resolved.immutable
-            ? 'public, max-age=31536000, immutable'
-            : 'public, max-age=60',
+        'Cache-Control': cacheControl,
     });
     if (req.method === 'HEAD') {
         res.end();
@@ -813,10 +1315,10 @@ async function serveSiteFile(req, res, dir, resolved, filePath, pathname) {
 
 // ---- ルーティング ----
 
-// ページ: 割り当てられたリポジトリの最新の正式版を、そのままサイトとして配信する。
+// ページ: 割り当てられたリポジトリの最新スナップショットを、そのままサイトとして配信する。
 async function handlePage(req, res, page, segments, pathname) {
     const dir = await ensureRepo(page.owner, page.repo);
-    await fetchRepo(page.owner, page.repo);
+    fetchRepo(page.owner, page.repo, { wait: false });
     if (!(await repoExists(dir))) {
         sendError(res, 404, 'NAP のリポジトリではありません');
         return;
@@ -855,12 +1357,11 @@ async function handleRaw(req, res, owner, repo, rest, pathname) {
         const refText = rest.slice(0, k).join('/');
         const filePath = rest.slice(k).join('/');
         if (filePath !== '' && !validFilePath(filePath)) continue;
-        let resolved = await resolveAny(refText);
-        if (resolved && !resolved.immutable) {
-            await fetchRepo(owner, repo);
-            resolved = (await resolveAny(refText)) || resolved;
-        }
+        const resolved = await resolveAny(refText);
         if (!resolved) continue;
+        if (!resolved.immutable) {
+            fetchRepo(owner, repo, { wait: false });
+        }
         await serveSiteFile(req, res, dir, resolved, filePath, pathname);
         return;
     }
@@ -880,7 +1381,7 @@ async function handleRaw(req, res, owner, repo, rest, pathname) {
 
 async function handleRepoInfo(req, res, owner, repo, style) {
     const dir = await ensureRepo(owner, repo);
-    await fetchRepo(owner, repo, { wait: false });
+    fetchRepo(owner, repo, { wait: false });
     if (!(await repoExists(dir))) {
         sendError(res, 404, 'NAP のリポジトリではありません');
         return;
@@ -904,13 +1405,13 @@ async function handleRepoInfo(req, res, owner, repo, style) {
                 : { versions: entries.length }),
             latest: latest ? await presentEntryWithDescription(dir, latest, style) : null,
         },
-        'public, max-age=60',
+        'public, max-age=10',
     );
 }
 
 async function handleVersions(req, res, owner, repo, style, url) {
     const dir = await ensureRepo(owner, repo);
-    await fetchRepo(owner, repo, { wait: false });
+    fetchRepo(owner, repo, { wait: false });
     if (!(await repoExists(dir))) {
         sendError(res, 404, 'NAP のリポジトリではありません');
         return;
@@ -925,11 +1426,14 @@ async function handleVersions(req, res, owner, repo, style, url) {
             {
                 repo: `${owner}/${repo}`,
                 latest: latest ? latest.id : null,
-                versions: await Promise.all(
-                    entries.map((entry) => presentEntryWithDescription(dir, entry, style)),
-                ),
+                versions: await (async () => {
+                    await preloadDescriptions(dir, entries);
+                    return Promise.all(
+                        entries.map((entry) => presentEntryWithDescription(dir, entry, style)),
+                    );
+                })(),
             },
-            'public, max-age=60',
+            'public, max-age=10',
         );
         return;
     }
@@ -947,19 +1451,22 @@ async function handleVersions(req, res, owner, repo, style, url) {
         res,
         200,
         {
-            versions: await Promise.all(
-                page.map((entry) => presentEntryWithDescription(dir, entry, style)),
-            ),
+            versions: await (async () => {
+                await preloadDescriptions(dir, page);
+                return Promise.all(
+                    page.map((entry) => presentEntryWithDescription(dir, entry, style)),
+                );
+            })(),
             has_next: hasNext,
             next_cursor: hasNext && page.length > 0 ? page[page.length - 1].id : null,
         },
-        'public, max-age=60',
+        'public, max-age=10',
     );
 }
 
 async function handleVersionDetail(req, res, owner, repo, refText, style) {
     const dir = await ensureRepo(owner, repo);
-    await fetchRepo(owner, repo, { wait: false });
+    fetchRepo(owner, repo, { wait: false });
     if (!(await repoExists(dir))) {
         sendError(res, 404, 'NAP のリポジトリではありません');
         return;
@@ -1004,7 +1511,7 @@ async function snapshotEntryFor(owner, repo, dir, refText) {
         deprecated: false,
         commit: snap.commit,
         source: snap.head,
-        at: null,
+        at: snap.at || null,
         snapshotManifest: snap.manifest,
     };
 }
@@ -1012,13 +1519,11 @@ async function snapshotEntryFor(owner, repo, dir, refText) {
 async function manifestWithSizes(dir, commit, manifest) {
     if (manifest && manifest.files) {
         try {
-            const tree = await gitText(['ls-tree', '-r', '-l', '-z', commit], dir);
+            const { files } = await loadTreeEntries(dir, commit);
             const sizes = {};
-            for (const record of tree.split('\0')) {
-                const match = /^\d+ blob [0-9a-f]+\s+(\d+)	(.+)$/.exec(record);
-                if (match && Object.prototype.hasOwnProperty.call(manifest.files, match[2])) {
-                    sizes[match[2]] = Number(match[1]);
-                }
+            for (const rel of Object.keys(manifest.files)) {
+                const info = files.get(rel);
+                if (info && info.size >= 0) sizes[rel] = info.size;
             }
             manifest.sizes = sizes;
         } catch {}
@@ -1039,19 +1544,7 @@ async function versionManifest(dir, entry) {
     } catch {
         manifest = null;
     }
-    if (manifest && manifest.files) {
-        try {
-            const tree = await gitText(['ls-tree', '-r', '-l', '-z', entry.commit], dir);
-            const sizes = {};
-            for (const record of tree.split('\0')) {
-                const match = /^\d+ blob [0-9a-f]+\s+(\d+)\t(.+)$/.exec(record);
-                if (match && Object.prototype.hasOwnProperty.call(manifest.files, match[2])) {
-                    sizes[match[2]] = Number(match[1]);
-                }
-            }
-            manifest.sizes = sizes;
-        } catch {}
-    }
+    await manifestWithSizes(dir, entry.commit, manifest);
     if (manifestCache.size >= 256) {
         manifestCache.delete(manifestCache.keys().next().value);
     }
@@ -1076,28 +1569,78 @@ function resolveEntry(entries, refText) {
 
 const archiveJobs = new Map();
 
+// ZIP の末尾に中央ディレクトリの終端記録があるか。生成が途中で止まった ZIP を弾く。
+async function zipLooksComplete(file) {
+    let handle = null;
+    try {
+        const stat = await fs.promises.stat(file);
+        if (stat.size < 22) return false;
+        handle = await fs.promises.open(file, 'r');
+        const tailSize = Math.min(stat.size, 65557);
+        const buf = Buffer.alloc(tailSize);
+        await handle.read(buf, 0, tailSize, stat.size - tailSize);
+        return buf.includes(Buffer.from([0x50, 0x4b, 0x05, 0x06]));
+    } catch {
+        return false;
+    } finally {
+        if (handle) await handle.close().catch(() => {});
+    }
+}
+
 // 版の ZIP を作ってキャッシュする。版は不変なので、コミットごとに1回だけ作る。
+// 生成に失敗した ZIP はキャッシュに残さず、次回の要求で作り直す。
 async function ensureArchiveFile(dir, entry) {
     const target = path.join(ARCHIVES_DIR, `${entry.commit}.zip`);
-    try {
-        await fs.promises.access(target);
-        return target;
-    } catch (_) {}
+    if (await zipLooksComplete(target)) return target;
+    await fs.promises.rm(target, { force: true }).catch(() => {});
     if (!archiveJobs.has(entry.commit)) {
         const job = (async () => {
-            const tmp = `${target}.tmp`;
-            await new Promise((resolve, reject) => {
-                const out = fs.createWriteStream(tmp);
-                const child = spawn('git', ['-C', dir, 'archive', '--format=zip', entry.commit], {
-                    stdio: ['ignore', 'pipe', 'ignore'],
+            const tmp = `${target}.tmp-${process.pid}`;
+            try {
+                await new Promise((resolve, reject) => {
+                    const out = fs.createWriteStream(tmp);
+                    const child = spawn('git', ['-C', dir, 'archive', '--format=zip', entry.commit], {
+                        stdio: ['ignore', 'pipe', 'ignore'],
+                    });
+                    let settled = false;
+                    const fail = (error) => {
+                        if (!settled) {
+                            settled = true;
+                            reject(error);
+                        }
+                    };
+                    child.on('error', fail);
+                    out.on('error', fail);
+                    child.stdout.pipe(out);
+                    child.on('close', (code) => {
+                        if (code !== 0) {
+                            fail(new Error(`git archive が終了コード ${code} で失敗しました`));
+                            return;
+                        }
+                        if (out.writableFinished) {
+                            if (!settled) {
+                                settled = true;
+                                resolve();
+                            }
+                            return;
+                        }
+                        out.on('finish', () => {
+                            if (!settled) {
+                                settled = true;
+                                resolve();
+                            }
+                        });
+                    });
                 });
-                child.stdout.pipe(out);
-                child.on('error', reject);
-                out.on('error', reject);
-                out.on('finish', resolve);
-            });
-            await fs.promises.rename(tmp, target);
-            return target;
+                if (!(await zipLooksComplete(tmp))) {
+                    throw new Error('生成された ZIP が不完全です');
+                }
+                await fs.promises.rename(tmp, target);
+                return target;
+            } catch (error) {
+                await fs.promises.rm(tmp, { force: true }).catch(() => {});
+                throw error;
+            }
         })();
         archiveJobs.set(entry.commit, job);
         job.catch(() => {}).finally(() => archiveJobs.delete(entry.commit));
@@ -1107,7 +1650,7 @@ async function ensureArchiveFile(dir, entry) {
 
 async function handleVersionArchive(req, res, owner, repo, refText) {
     const dir = await ensureRepo(owner, repo);
-    await fetchRepo(owner, repo);
+    fetchRepo(owner, repo, { wait: false });
     if (!(await repoExists(dir))) {
         sendError(res, 404, 'NAP のリポジトリではありません');
         return;
