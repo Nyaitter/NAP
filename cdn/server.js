@@ -20,6 +20,7 @@ const PORT = Number(process.env.PORT || 8780);
 const DATA_DIR = process.env.NAP_CDN_DATA || path.join(__dirname, 'data');
 const UPSTREAM = (process.env.NAP_CDN_UPSTREAM || 'https://github.com').replace(/\/+$/, '');
 const FETCH_INTERVAL_MS = Number(process.env.NAP_CDN_FETCH_INTERVAL_MS || 30000);
+const SERVE_ALL_FILES = process.env.NAP_CDN_SERVE_ALL_FILES === '1';
 const MISS_FETCH_INTERVAL_MS = 5000;
 // 配信を許可する所有者。既定は Nyaitter と nyantorusabu (Client のフォーク)。
 const ALLOWED_OWNERS = new Set(
@@ -73,6 +74,7 @@ const MIME_TYPES = {
     '.mjs': 'text/javascript; charset=utf-8',
     '.css': 'text/css; charset=utf-8',
     '.json': 'application/json; charset=utf-8',
+    '.webmanifest': 'application/manifest+json; charset=utf-8',
     '.txt': 'text/plain; charset=utf-8',
     '.md': 'text/plain; charset=utf-8',
     '.svg': 'image/svg+xml',
@@ -86,6 +88,30 @@ const MIME_TYPES = {
     '.gz': 'application/gzip',
     '.bin': 'application/octet-stream',
 };
+
+const FILE_SECURITY_HEADERS = {
+    'Strict-Transport-Security': 'max-age=31536000; includeSubDomains',
+    'X-Content-Type-Options': 'nosniff',
+    'Referrer-Policy': 'strict-origin-when-cross-origin',
+    'Permissions-Policy': 'camera=(self), microphone=(self), display-capture=(self), geolocation=(), payment=(), usb=()',
+};
+
+const HTML_CSP = [
+    "default-src 'self'",
+    "base-uri 'self'",
+    "object-src 'none'",
+    "form-action 'self'",
+    "frame-ancestors 'self'",
+    "script-src 'self' https:",
+    "frame-src 'self' https://challenges.cloudflare.com https://www.youtube.com https://www.youtube-nocookie.com https://embed.nicovideo.jp https://w.soundcloud.com https://oauth.telegram.org https://t.me https://pagead2.googlesyndication.com https://googleads.g.doubleclick.net https://tpc.googlesyndication.com",
+    "style-src 'self' 'unsafe-inline' https:",
+    "img-src 'self' data: blob: https:",
+    "media-src 'self' data: blob: https:",
+    "font-src 'self' data: https://fonts.gstatic.com",
+    "connect-src 'self' https: wss:",
+    "worker-src 'self'",
+    "manifest-src 'self'",
+].join('; ');
 
 
 // ルートで返す OpenAPI 文書。
@@ -1232,10 +1258,17 @@ async function loadBlob(dir, target) {
 
 async function serveFile(req, res, dir, resolved, filePath) {
     const target = `${resolved.commit}:${filePath}`;
-    const type = MIME_TYPES[path.extname(filePath).toLowerCase()] || 'application/octet-stream';
-    const cacheControl = resolved.immutable
+    const extension = path.extname(filePath).toLowerCase();
+    const type = MIME_TYPES[extension] || 'application/octet-stream';
+    const versionCache = resolved.immutable
         ? 'public, max-age=31536000, immutable'
         : 'public, max-age=60';
+    const headers = {
+        'Content-Type': type,
+        'Access-Control-Allow-Origin': '*',
+        'Cache-Control': path.basename(filePath) === 'sw.js' ? 'no-cache' : versionCache,
+    };
+    if (extension === '.html') headers['Content-Security-Policy'] = HTML_CSP;
     const buf = await loadBlob(dir, target);
     if (buf === null) {
         sendError(res, 404, 'ファイルが見つかりません');
@@ -1243,10 +1276,8 @@ async function serveFile(req, res, dir, resolved, filePath) {
     }
     if (buf !== undefined) {
         res.writeHead(200, {
-            'Content-Type': type,
+            ...headers,
             'Content-Length': buf.length,
-            'Access-Control-Allow-Origin': '*',
-            'Cache-Control': cacheControl,
         });
         if (req.method === 'HEAD') {
             res.end();
@@ -1262,10 +1293,8 @@ async function serveFile(req, res, dir, resolved, filePath) {
     }
     const size = Number(await gitText(['cat-file', '-s', target], dir));
     res.writeHead(200, {
-        'Content-Type': type,
+        ...headers,
         'Content-Length': size,
-        'Access-Control-Allow-Origin': '*',
-        'Cache-Control': cacheControl,
     });
     if (req.method === 'HEAD') {
         res.end();
@@ -1281,6 +1310,16 @@ async function serveFile(req, res, dir, resolved, filePath) {
 // サイトとしての配信。フォルダには index.html を返し、末尾に / が無ければ付け直す。
 // 版の参照では、版に無いファイルを版の出典から返す。
 async function serveSiteFile(req, res, dir, resolved, filePath, pathname) {
+    for (const [name, value] of Object.entries(FILE_SECURITY_HEADERS)) {
+        res.setHeader(name, value);
+    }
+    const segments = filePath.toLowerCase().split('/');
+    const name = segments.pop();
+    if (!SERVE_ALL_FILES && (segments.includes('tests') || name === 'tests' ||
+        name === 'nap.json' || name.endsWith('.cjs'))) {
+        sendError(res, 404, 'ファイルが見つかりません');
+        return;
+    }
     let commit = resolved.commit;
     let target = filePath;
     let type = target === '' ? 'tree' : await gitObjectType(dir, `${commit}:${target}`);
@@ -1887,5 +1926,5 @@ const server = http.createServer((req, res) => {
     });
 });
 server.listen(PORT, () => {
-    console.log(`nap-cdn listening on ${PORT} (data: ${DATA_DIR}, upstream: ${UPSTREAM})`);
+    console.log(`nap-cdn listening on ${server.address().port} (data: ${DATA_DIR}, upstream: ${UPSTREAM})`);
 });

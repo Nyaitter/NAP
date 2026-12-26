@@ -16,6 +16,7 @@ $ node cdn/server.js
 | NAP_CDN_DATA | データを置くフォルダ | cdn/data |
 | NAP_CDN_UPSTREAM | 取り寄せ元の基底 | https://github.com |
 | NAP_CDN_FETCH_INTERVAL_MS | 取り寄せの間隔。単位はミリ秒 | 30000 |
+| NAP_CDN_SERVE_ALL_FILES | 除外対象のファイルも配信する場合は `1` | 未設定 |
 | NAP_PAGES | ページのホスト名とリポジトリの対応。JSON 形式 | なし |
 | GITHUB_TOKEN | 検索に使う GitHub のトークン | なし |
 | CDN_ALLOWED_OWNERS | 配信を許可する所有者。カンマ区切り | Nyaitter,nyantorusabu |
@@ -36,6 +37,8 @@ latest は、リポジトリの既定ブランチの先頭から組み立てま�
 対象は、許可された所有者またはリポジトリだけです。許可されていないときはエラーを返します。
 
 版のファイルは長く保持されます。ブランチのファイルは60秒だけ保持されます。版に無いファイルは、版のもとになったリポジトリのファイルが返ります。
+
+ブラウザーは `sw.js` を使う前に更新を確認します。既定では `tests/` 配下、`nap.json`、`.cjs` のファイルを直接開くと 404 が返ります。
 
 ## ページ
 
@@ -65,6 +68,24 @@ createClient({ rawBase: 'https://cdn.example.jp' })
 ```console
 $ NAP_RAW_BASE=https://cdn.example.jp nap get Nyaitter/Client
 ```
+
+## 配信前ゲート（リリース前起動スモークテスト手順）
+
+1. CDN のフォルダで `node --test cdn/server.test.mjs` を実行し、すべて通ることを確認します。
+2. `/path/to/Client` をリリース候補の Client のフォルダに置き換え、ローカルで配信を開始します。
+
+   ```sh
+   smoke_dir=$(mktemp -d)
+   mkdir -p "$smoke_dir/upstream/example"
+   git clone --bare --branch "$(git -C /path/to/Client rev-parse --abbrev-ref HEAD)" \
+     /path/to/Client "$smoke_dir/upstream/example/client.git"
+   NAP_CDN_UPSTREAM="$smoke_dir/upstream" NAP_CDN_DATA="$smoke_dir/data" \
+     CDN_ALLOWED_OWNERS=example NAP_PAGES='{"localhost":"example/client"}' \
+     node cdn/server.js
+   ```
+
+3. 新しいブラウザープロファイルで `http://localhost:8780/` を開き、初期画面が表示されて操作できることを確認します。開発者ツールで、起動に必要なファイルの読み込み、Service Worker の登録、マニフェストの読み込みを確認します。ログイン画面の Turnstile、投稿の埋め込み、通話の接続も確認します。
+4. すべて確認できたら、サーバーを停止し、リリース候補を `main` に反映します。
 
 ## API
 
