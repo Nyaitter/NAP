@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
 import { execFile, spawn } from 'node:child_process';
 import { once } from 'node:events';
+import { request as httpRequest } from 'node:http';
 import { mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
@@ -31,6 +32,9 @@ async function makeRepo(root) {
         'manifest.webmanifest': '{}',
         'sw.js': 'self.addEventListener("fetch", () => {});',
         'app.js': 'export {};',
+        'widgets/index.html': '<!doctype html><title>Widget</title>',
+        'widgets/run.js': 'export {};',
+        'widgets/other.js': 'export {};',
         'app.css': 'body { margin: 0; }',
         'tests/index.html': '<title>Tests</title>',
         'nested/tool.cjs': 'module.exports = {};',
@@ -50,7 +54,7 @@ async function makeRepo(root) {
     return { upstream, commit };
 }
 
-async function startServer(t, root, upstream, serveAllFiles) {
+async function startServer(t, root, upstream, serveAllFiles, extraEnv = {}) {
     const env = {
         ...process.env,
         PORT: '0',
@@ -58,6 +62,7 @@ async function startServer(t, root, upstream, serveAllFiles) {
         NAP_CDN_UPSTREAM: upstream,
         NAP_PAGES: JSON.stringify({ [pageHost]: repo }),
         CDN_ALLOWED_OWNERS: 'example',
+        ...extraEnv,
     };
     delete env.NAP_CDN_SERVE_ALL_FILES;
     if (serveAllFiles) env.NAP_CDN_SERVE_ALL_FILES = serveAllFiles;
@@ -79,10 +84,20 @@ async function startServer(t, root, upstream, serveAllFiles) {
     ]);
     const port = line.match(/^nap-cdn listening on (\d+)/)?.[1];
     assert.ok(port, line);
-    return (path, options, host = '127.0.0.1') => fetch(`http://${host}:${port}${path}`, {
-        signal: AbortSignal.timeout(5000),
-        ...options,
-    });
+    return (path, options, host = '127.0.0.1') => {
+        if (options?.headers?.Host) return new Promise((resolve,reject) => {
+            const req = httpRequest({hostname:'127.0.0.1',port:Number(port),path,method:options.method||'GET',headers:options.headers},res=>{
+                const chunks=[];
+                res.on('data',chunk=>chunks.push(chunk));
+                res.on('end',()=>resolve(new Response(chunks.length?Buffer.concat(chunks):null,{status:res.statusCode,headers:res.headers})));
+                res.on('error',reject);
+            });
+            req.on('error',reject);
+            req.setTimeout(5000,()=>req.destroy(new Error('HTTP timeout')));
+            req.end();
+        });
+        return fetch(`http://${host}:${port}${path}`, { signal: AbortSignal.timeout(5000), ...options });
+    };
 }
 
 function checkHeaders(response) {
@@ -168,4 +183,41 @@ test('CDN static delivery', async (t) => {
             await response.text();
         }
     });
+});
+
+test('configured static policy is scoped to exact page host and resolved raw asset', async t => {
+    const root = await mkdtemp(join(tmpdir(),'nap-static-policy-'));
+    t.after(()=>rm(root,{recursive:true,force:true}));
+    const {upstream,commit}=await makeRepo(root);
+    const host='cdn.example.test', parent='app.example.test';
+    const url='https://'+host+'/'+repo+'/latest/widgets/';
+    const pages=JSON.stringify({[parent]:repo,'other.example.test':repo});
+    const csp="default-src 'none'; script-src "+url+"run.js https://widgets.example.test; frame-ancestors https://"+parent+"; worker-src 'none'";
+    const headers={'Content-Security-Policy':csp,'Referrer-Policy':'no-referrer','Permissions-Policy':'camera=(), microphone=()','Cache-Control':'no-store','X-Content-Type-Options':'nosniff'};
+    const entries=['widgets/index.html','widgets/run.js'].map(asset=>({host,repo,ref:'latest',asset,headers}));
+    const extra={NAP_PAGES:pages,NAP_PAGE_FRAME_SOURCES:JSON.stringify({[parent]:[url]}),NAP_RAW_STATIC_POLICIES:JSON.stringify(entries)};
+    const request=await startServer(t,root,upstream,null,extra);
+    const at=(h,p,options={})=>request(p,{...options,headers:{...options.headers,Host:h}});
+    const page=await at(parent,'/');
+    assert.equal(page.status,200);
+    const frame=page.headers.get('content-security-policy').split(';').find(x=>x.trim().startsWith('frame-src '));
+    assert.ok(frame.includes(url));assert.ok(!frame.split(/\s+/).includes('https://'+host));
+    assert.ok(!(await at('other.example.test','/')).headers.get('content-security-policy').includes(url));
+    for(const p of ['/'+repo+'/latest/widgets/','/'+repo+'/latest/widgets/index.html','/'+repo+'/latest/widgets/%69ndex.html?x=1','/'+repo+'/latest/widgets/run.js']) {
+        const res=await at(host,p);
+        assert.equal(res.status,200,p);
+        for(const [name,value] of Object.entries(headers))assert.equal(res.headers.get(name),value,name);
+        assert.equal(res.headers.get('access-control-allow-origin'),null);
+        assert.equal(res.headers.get('set-cookie'),null);
+    }
+    const head=await at(host,'/'+repo+'/latest/widgets/',{method:'HEAD'});assert.equal(head.status,200);assert.equal(await head.text(),'');assert.equal(head.headers.get('content-security-policy'),csp);
+    for(const [h,p] of [[host,'/'+repo+'/'+commit+'/widgets/'],[host,'/'+repo+'/latest/widgets/other.js'],['evil.example.test','/'+repo+'/latest/widgets/'],[parent,'/widgets/']]) {
+        const res=await at(h,p);
+        assert.equal(res.status,200,p);
+        assert.notEqual(res.headers.get('content-security-policy'),csp);
+        assert.equal(res.headers.get('access-control-allow-origin'),'*');
+    }
+    const invalid=await startServer(t,root,upstream,null,{...extra,NAP_RAW_STATIC_POLICIES:JSON.stringify([{...entries[0],headers:{...headers,'Content-Security-Policy':"default-src *"}}])});
+    assert.ok(!(await invalid('/',{headers:{Host:parent}})).headers.get('content-security-policy').includes(url));
+    assert.notEqual((await invalid('/'+repo+'/latest/widgets/',{headers:{Host:host}})).headers.get('content-security-policy'),csp);
 });

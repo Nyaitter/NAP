@@ -18,6 +18,8 @@ $ node cdn/server.js
 | NAP_CDN_FETCH_INTERVAL_MS | 取り寄せの間隔。単位はミリ秒 | 30000 |
 | NAP_CDN_SERVE_ALL_FILES | 除外対象のファイルも配信する場合は `1` | 未設定 |
 | NAP_PAGES | ページのホスト名とリポジトリの対応。JSON 形式 | なし |
+| NAP_PAGE_FRAME_SOURCES | ページホストごとの追加フレームURL。JSON 形式 | なし |
+| NAP_RAW_STATIC_POLICIES | rawファイルごとの応答ヘッダー。JSON 形式 | なし |
 | GITHUB_TOKEN | 検索に使う GitHub のトークン | なし |
 | CDN_ALLOWED_OWNERS | 配信を許可する所有者。カンマ区切り | Nyaitter,nyantorusabu |
 | CDN_ALLOWED_REPOS | 追加で許可するリポジトリ。`所有者/リポジトリ` をカンマ区切り | なし |
@@ -68,6 +70,32 @@ createClient({ rawBase: 'https://cdn.example.jp' })
 ```console
 $ NAP_RAW_BASE=https://cdn.example.jp nap get Nyaitter/Client
 ```
+
+## 静的ファイルの応答ヘッダー
+
+`NAP_PAGE_FRAME_SOURCES` は登録済みのページに、指定した HTTPS URL のフレームを追加で許可します。
+
+```json
+{"app.example.test": ["https://cdn.example.test/example/client/latest/widgets/"]}
+```
+
+`NAP_RAW_STATIC_POLICIES` は、配信ホスト・許可済みリポジトリ・参照・ファイルがすべて一致したときだけ指定した応答ヘッダーを返します。フォルダの index.html と直接指定した index.html に同じ設定が適用されます。
+
+```json
+[{
+  "host": "cdn.example.test",
+  "repo": "example/client",
+  "ref": "latest",
+  "asset": "widgets/index.html",
+  "headers": {
+    "Content-Security-Policy": "default-src 'none'; frame-ancestors https://app.example.test",
+    "Referrer-Policy": "no-referrer",
+    "Cache-Control": "no-store"
+  }
+}]
+```
+
+設定できるヘッダーは CSP、Referrer-Policy、Permissions-Policy、Cache-Control、X-Content-Type-Options、Cross-Origin-Resource-Policy です。ワイルドカードは使えません。対象ファイルに CORS の許可ヘッダーは付きません。設定がない場合は通常の配信と同じです。
 
 ## 配信前ゲート（リリース前起動スモークテスト手順）
 

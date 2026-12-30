@@ -15,6 +15,7 @@ const fs = require('fs');
 const path = require('path');
 const { execFile, spawn } = require('child_process');
 const { createSnapshotBuilder } = require('./git-snapshot');
+const { createStaticResponsePolicy } = require('./static-response-policy');
 
 const PORT = Number(process.env.PORT || 8780);
 const DATA_DIR = process.env.NAP_CDN_DATA || path.join(__dirname, 'data');
@@ -67,6 +68,12 @@ function parsePages(text) {
     return pages;
 }
 const PAGES = parsePages(process.env.NAP_PAGES);
+const staticResponsePolicy = createStaticResponsePolicy({
+    pages: PAGES,
+    isAllowedRepo,
+    frameSources: process.env.NAP_PAGE_FRAME_SOURCES,
+    rawPolicies: process.env.NAP_RAW_STATIC_POLICIES,
+});
 
 const MIME_TYPES = {
     '.html': 'text/html; charset=utf-8',
@@ -1256,7 +1263,7 @@ async function loadBlob(dir, target) {
     }
 }
 
-async function serveFile(req, res, dir, resolved, filePath) {
+async function serveFile(req, res, dir, resolved, filePath, policy) {
     const target = `${resolved.commit}:${filePath}`;
     const extension = path.extname(filePath).toLowerCase();
     const type = MIME_TYPES[extension] || 'application/octet-stream';
@@ -1265,10 +1272,11 @@ async function serveFile(req, res, dir, resolved, filePath) {
         : 'public, max-age=60';
     const headers = {
         'Content-Type': type,
-        'Access-Control-Allow-Origin': '*',
+        ...(!policy ? { 'Access-Control-Allow-Origin': '*' } : {}),
         'Cache-Control': path.basename(filePath) === 'sw.js' ? 'no-cache' : versionCache,
     };
-    if (extension === '.html') headers['Content-Security-Policy'] = HTML_CSP;
+    if (extension === '.html') headers['Content-Security-Policy'] = staticResponsePolicy.pageCsp(req, HTML_CSP);
+    if (policy) Object.assign(headers, policy);
     const buf = await loadBlob(dir, target);
     if (buf === null) {
         sendError(res, 404, 'ファイルが見つかりません');
@@ -1309,7 +1317,7 @@ async function serveFile(req, res, dir, resolved, filePath) {
 
 // サイトとしての配信。フォルダには index.html を返し、末尾に / が無ければ付け直す。
 // 版の参照では、版に無いファイルを版の出典から返す。
-async function serveSiteFile(req, res, dir, resolved, filePath, pathname) {
+async function serveSiteFile(req, res, dir, resolved, filePath, pathname, rawRoute) {
     for (const [name, value] of Object.entries(FILE_SECURITY_HEADERS)) {
         res.setHeader(name, value);
     }
@@ -1349,7 +1357,7 @@ async function serveSiteFile(req, res, dir, resolved, filePath, pathname) {
             commit = resolved.sourceCommit;
         }
     }
-    await serveFile(req, res, dir, { commit, immutable: resolved.immutable }, target);
+    await serveFile(req, res, dir, { commit, immutable: resolved.immutable }, target, staticResponsePolicy.rawHeaders(req,rawRoute,target));
 }
 
 // ---- ルーティング ----
@@ -1401,7 +1409,7 @@ async function handleRaw(req, res, owner, repo, rest, pathname) {
         if (!resolved.immutable) {
             fetchRepo(owner, repo, { wait: false });
         }
-        await serveSiteFile(req, res, dir, resolved, filePath, pathname);
+        await serveSiteFile(req, res, dir, resolved, filePath, pathname, { owner, repo, ref: refText });
         return;
     }
     // どの参照でも解決できなければ、未取り寄せの可能性があるので1回だけ取り寄せて再試行。
@@ -1412,7 +1420,7 @@ async function handleRaw(req, res, owner, repo, rest, pathname) {
         if (filePath !== '' && !validFilePath(filePath)) continue;
         const resolved = await resolveAny(refText);
         if (!resolved) continue;
-        await serveSiteFile(req, res, dir, resolved, filePath, pathname);
+        await serveSiteFile(req, res, dir, resolved, filePath, pathname, { owner, repo, ref: refText });
         return;
     }
     sendError(res, 404, '見つかりません');
